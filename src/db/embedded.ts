@@ -9,7 +9,7 @@ import { join } from 'node:path';
  * tes race condition di atasnya akan selalu hijau tanpa membuktikan apa pun.
  * Data bersifat sementara dan dihapus saat proses berhenti.
  */
-export async function startEmbeddedPostgres(): Promise<{ url: string; stop: () => Promise<void> }> {
+export async function startEmbeddedPostgres({ durable = false } = {}): Promise<{ url: string; stop: () => Promise<void> }> {
   const port = await freePort();
   const log: string[] = [];
   try {
@@ -21,8 +21,9 @@ export async function startEmbeddedPostgres(): Promise<{ url: string; stop: () =
       password: 'postgres',
       persistent: false, // foldernya dihapus saat berhenti, termasuk lewat Ctrl+C
       initdbFlags: ['--encoding=UTF8', '--locale=C'],
-      // Aman dimatikan karena datanya memang sekali pakai.
-      postgresFlags: ['-c', 'fsync=off', '-c', 'max_connections=200', '-c', 'listen_addresses=127.0.0.1'],
+      // Tanpa fsync lebih cepat, dan aman karena datanya memang sekali pakai. Uji beban memakai
+      // durable: di sana biaya menulis ke disk justru bagian dari yang diukur.
+      postgresFlags: ['-c', `fsync=${durable ? 'on' : 'off'}`, '-c', 'max_connections=200', '-c', 'listen_addresses=127.0.0.1'],
       onLog: (message) => log.push(String(message)),
       onError: (message) => log.push(String(message)),
     });
