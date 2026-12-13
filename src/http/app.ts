@@ -1,0 +1,185 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { z } from 'zod';
+import type { Db } from '../db/pool.js';
+import { AppError, RetryableError } from '../lib/errors.js';
+import * as center from '../services/command-center.js';
+import * as orders from '../services/orders.js';
+import * as pos from '../services/pos.js';
+import * as serials from '../services/serials.js';
+import { verifyScan } from '../services/verification.js';
+
+const text = z.string().trim().min(1).max(100);
+const date = z.iso.date();
+const rupiah = z.number().int().nonnegative();
+
+const schemas = {
+  batch: z.object({
+    batchNo: text, sku: text, producedOn: date, expiresOn: date,
+    pallets: z.number().int().min(1).max(20),
+    cartonsPerPallet: z.number().int().min(1).max(100),
+    unitsPerCarton: z.number().int().min(1).max(200),
+  }),
+  receipt: z.object({ palletSscc: text, location: text }),
+  shipment: z.object({
+    shipmentNo: text, from: text, to: text,
+    palletSsccs: z.array(text).max(100).optional(),
+    cartonSsccs: z.array(text).max(1000).optional(),
+  }),
+  quarantine: z.object({ serials: z.array(text).min(1).max(1000), quarantined: z.boolean(), reason: text }),
+  verify: z.object({
+    qr: text,
+    pin: z.string().regex(/^\d{6}$/, 'PIN terdiri dari 6 angka').optional(),
+    deviceId: text,
+    lat: z.number().min(-90).max(90).optional(),
+    lng: z.number().min(-180).max(180).optional(),
+  }),
+  order: z.object({
+    channel: z.enum(['D2C', 'MARKETPLACE']),
+    customerRef: text,
+    lines: z.array(z.object({ sku: text, qty: z.number().int().min(1).max(1000) })).min(1).max(50),
+  }),
+  payment: z.object({ providerRef: text, amountIdr: rupiah, method: text }),
+  cancel: z.object({ reason: text }),
+  sync: z.object({
+    store: text,
+    deviceId: text,
+    transactions: z.array(z.object({
+      clientTxnId: z.uuid(),
+      occurredAt: z.iso.datetime({ offset: true }),
+      cashierRef: text,
+      payment: z.object({ method: text, providerRef: text.optional() }),
+      items: z.array(z.object({ barcode: text, serial: text, unitPriceIdr: rupiah })).min(1).max(200),
+    })).min(1).max(200),
+  }),
+  heartbeat: z.object({ store: text, pendingTransactions: z.number().int().nonnegative() }),
+  validateUnit: z.object({ store: text, barcode: text, qr: text }),
+};
+
+const id = (req: Request) => z.uuid().parse(req.params.id);
+
+export function createApp(db: Db) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/healthz', async (_req, res) => {
+    await db.query('SELECT 1');
+    res.json({ ok: true });
+  });
+
+  // ------------------------------------------------ Pilar A: produksi & hologram --
+  app.post('/api/production/batches', async (req, res) => {
+    res.status(201).json(await serials.produceBatch(db, schemas.batch.parse(req.body)));
+  });
+  app.post('/api/warehouse/receipts', async (req, res) => {
+    const body = schemas.receipt.parse(req.body);
+    const receipt = await serials.receivePallet(db, body.palletSscc, body.location);
+    await orders.retryPaidOrders(db); // pelanggan yang sudah membayar dan menunggu didahulukan
+    res.status(201).json(receipt);
+  });
+  app.post('/api/shipments', async (req, res) => {
+    const shipment = await serials.shipCartons(db, schemas.shipment.parse(req.body));
+    await orders.retryPaidOrders(db);
+    res.status(201).json(shipment);
+  });
+  app.post('/api/quarantine', async (req, res) => {
+    const body = schemas.quarantine.parse(req.body);
+    const result = await serials.setQuarantine(db, body.serials, body.quarantined, body.reason);
+    if (!body.quarantined) await orders.retryPaidOrders(db);
+    res.json(result);
+  });
+  app.get('/api/serials/:code/trace', async (req, res) => {
+    res.json(await serials.traceSerial(db, req.params.code));
+  });
+  app.post('/api/verify', async (req, res) => {
+    res.json(await verifyScan(db, schemas.verify.parse(req.body)));
+  });
+
+  // ------------------------------------------------------- Pilar B: order & stok --
+  app.get('/api/stock/:sku', async (req, res) => {
+    res.json(await orders.getAvailability(db, req.params.sku));
+  });
+  app.post('/api/orders', async (req, res) => {
+    const key = req.header('Idempotency-Key');
+    if (!key || key.length > 200) {
+      throw new AppError(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Header Idempotency-Key wajib diisi');
+    }
+    const { replayed, response } = await orders.createOrder(db, key, schemas.order.parse(req.body));
+    if (replayed) res.setHeader('Idempotency-Replayed', 'true');
+    res.status(replayed ? 200 : 201).json(response);
+  });
+  app.get('/api/orders/:id', async (req, res) => {
+    res.json(await orders.getOrder(db, id(req)));
+  });
+  app.post('/api/orders/:id/pay', async (req, res) => {
+    res.json(await orders.payOrder(db, id(req), schemas.payment.parse(req.body)));
+  });
+  app.post('/api/orders/:id/allocate', async (req, res) => {
+    res.json(await orders.allocateOrder(db, id(req)));
+  });
+  app.post('/api/orders/:id/fulfill', async (req, res) => {
+    res.json(await orders.fulfillOrder(db, id(req)));
+  });
+  app.post('/api/orders/:id/cancel', async (req, res) => {
+    res.json(await orders.cancelOrder(db, id(req), schemas.cancel.parse(req.body).reason));
+  });
+
+  // -------------------------------------------------------- Pilar C: POS OwnStore --
+  app.post('/api/pos/sync', async (req, res) => {
+    const body = schemas.sync.parse(req.body);
+    res.json(await pos.syncPos(db, body.store, body.deviceId, body.transactions));
+  });
+  app.post('/api/pos/heartbeat', async (req, res) => {
+    const body = schemas.heartbeat.parse(req.body);
+    res.json(await pos.heartbeat(db, body.store, body.pendingTransactions));
+  });
+  app.post('/api/pos/validate-unit', async (req, res) => {
+    const body = schemas.validateUnit.parse(req.body);
+    res.json(await pos.validateUnit(db, body.store, body.barcode, body.qr));
+  });
+  app.get('/api/pos/:store/snapshot', async (req, res) => {
+    res.json(await pos.offlineSnapshot(db, req.params.store));
+  });
+
+  // ------------------------------------------------------ Pilar D: command center --
+  app.get('/api/command-center/stock', async (_req, res) => {
+    res.json(await center.stockOverview(db));
+  });
+  app.get('/api/command-center/diversion', async (_req, res) => {
+    res.json(await center.diversionReport(db));
+  });
+  app.get('/api/command-center/anomalies', async (_req, res) => {
+    res.json(await center.listAnomalies(db));
+  });
+  app.get('/api/command-center/cases', async (_req, res) => {
+    res.json(await center.listCases(db));
+  });
+  app.get('/api/command-center/stock-drift', async (_req, res) => {
+    res.json(await center.stockDrift(db));
+  });
+
+  app.use((req, _res, next) => next(new AppError(404, 'NOT_FOUND', `${req.method} ${req.path} tidak ada`)));
+  app.use(handleError);
+  return app;
+}
+
+function handleError(error: unknown, _req: Request, res: Response, _next: NextFunction) {
+  const reply = (status: number, code: string, message: string, details?: unknown) =>
+    res.status(status).json({ error: { code, message, ...(details !== undefined && { details }) } });
+
+  if (error instanceof AppError) return reply(error.status, error.code, error.message, error.details);
+  if (error instanceof z.ZodError) {
+    const issues = error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message }));
+    return reply(400, 'INVALID_REQUEST', 'Permintaan tidak valid', issues);
+  }
+  const { code, type } = error as { code?: string; type?: string };
+  if (type === 'entity.parse.failed') return reply(400, 'INVALID_JSON', 'Body bukan JSON yang valid');
+  if (type === 'entity.too.large') return reply(413, 'BODY_TOO_LARGE', 'Body terlalu besar');
+  // Kunci tidak didapat tepat waktu, atau konflik yang tetap ada setelah diulang.
+  if (error instanceof RetryableError || ['55P03', '40P01', '40001'].includes(code ?? '')) {
+    res.setHeader('Retry-After', '1');
+    return reply(503, 'BUSY', 'Sistem sedang sibuk, silakan coba lagi');
+  }
+  console.error(error);
+  return reply(500, 'INTERNAL', 'Terjadi kesalahan di server');
+}
