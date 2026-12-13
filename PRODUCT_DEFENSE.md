@@ -227,6 +227,7 @@ Hasil lapis 3 lalu dipakai mengalibrasi lapis 1: bila eksperimen menunjukkan 1.2
 - **Iklan merembes** ke rayon tetangga karena orang bepergian. Beri jarak antar-rayon.
 - **Sell-in tertinggal dari sell-out** satu sampai beberapa minggu. Jangan menilai kampanye dari pesanan DC minggu yang sama.
 - **Data pribadi** (UU No. 27/2022): persetujuan eksplisit di halaman promo, nomor HP di-hash, lokasi dibulatkan ±1 km, dan scan tetap bisa dipakai tanpa izin lokasi.
+- **Geofencing promo dipertimbangkan, tetapi tidak dijadikan lapis utama.** Ia butuh izin lokasi latar belakang yang menurunkan partisipasi dan berisiko terhadap UU PDP, berada di dekat gerai tidak membuktikan pembelian, dan eksperimen per rayon sudah menjawab sebab-akibat dengan biaya lebih kecil. Geofencing tetap bisa dipakai sebagai pemicu notifikasi di aplikasi loyalti yang sudah diizinkan konsumen, bukan sebagai alat ukur atribusi.
 - **Jalan yang lebih murah tetap dicoba dulu:** minta laporan sell-out mingguan per toko ke Indomaret sebagai bagian dari negosiasi dagang. Satu berkas CSV per minggu mengalahkan model statistik apa pun.
 
 ### Metrik
