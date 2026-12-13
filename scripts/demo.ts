@@ -13,8 +13,9 @@ const OAT = { sku: 'FN-OAT-500', barcode: '8990000000017', price: 285_000 };
 const SEMARANG = { lat: -6.97, lng: 110.42 };
 const MEDAN = { lat: 3.6, lng: 98.67 };
 
-const postgres = await startEmbeddedPostgres();
-const db = createPool(postgres.url, 60);
+// DATABASE_URL dipakai bila diisi (misalnya docker compose / mesin yang menjalankan sebagai root).
+const postgres = process.env.DATABASE_URL ? null : await startEmbeddedPostgres();
+const db = createPool(process.env.DATABASE_URL || postgres!.url, 60);
 await ensureSchema(db);
 await seedMasterData(db);
 const server = createApp(db).listen(0);
@@ -142,4 +143,4 @@ say('Selisih stok vs serial vs ledger vs reservasi', `${(await get('/api/command
 server.close();
 server.closeAllConnections();
 await db.end();
-await postgres.stop();
+await postgres?.stop();
