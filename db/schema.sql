@@ -397,6 +397,19 @@ CREATE TABLE ad_spend_daily (
 
 -- ------------------------------------------------------------------- Lintas alur --
 
+-- Siapa boleh memanggil API. Key aslinya tidak pernah disimpan, hanya SHA-256-nya.
+CREATE TABLE api_keys (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name        text NOT NULL,
+  key_hash    text NOT NULL UNIQUE,
+  role        text NOT NULL CHECK (role IN ('ADMIN', 'WAREHOUSE', 'STORE_DEVICE', 'CS', 'MARKETING')),
+  location_id bigint REFERENCES locations (id),
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  revoked_at  timestamptz,
+  -- Perangkat kasir selalu terikat ke satu toko, dan hanya perangkat kasir.
+  CHECK ((role = 'STORE_DEVICE') = (location_id IS NOT NULL))
+);
+
 CREATE TABLE idempotency_keys (
   scope        text NOT NULL,
   key          text NOT NULL,

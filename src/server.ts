@@ -2,7 +2,7 @@ import { config } from './config.js';
 import { startEmbeddedPostgres } from './db/embedded.js';
 import { createPool, ensureSchema } from './db/pool.js';
 import { createApp } from './http/app.js';
-import { seedDemoData } from './seed.js';
+import { seedApiKeys, seedDemoData } from './seed.js';
 import { activatePending } from './services/loyalty.js';
 import { expireHolds, retryPaidOrders } from './services/orders.js';
 
@@ -13,6 +13,10 @@ if ((await ensureSchema(db)) && process.env.NODE_ENV !== 'production') {
   const samples = await seedDemoData(db);
   console.log('Data contoh terpasang. Label untuk dicoba di POST /api/verify:');
   console.table(samples);
+  console.log('API key contoh, header "Authorization: Bearer <key>". STORE_DEVICE terikat ke STR-BDG:');
+  console.table(await seedApiKeys(db));
+} else {
+  console.log('Data contoh tidak dipasang. API key baru dibuat dengan: npm run create-key');
 }
 
 const server = createApp(db).listen(config.port, () => {

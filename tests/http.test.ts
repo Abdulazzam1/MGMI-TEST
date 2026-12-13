@@ -1,7 +1,7 @@
 import type { AddressInfo } from 'node:net';
-import { afterAll, expect, it } from 'vitest';
+import { afterAll, beforeEach, expect, it } from 'vitest';
 import { createApp } from '../src/http/app.js';
-import { supply } from '../src/seed.js';
+import { seedApiKeys, supply } from '../src/seed.js';
 import { getOrder } from '../src/services/orders.js';
 import { OAT, paidOrder, useDatabase } from './helpers.js';
 
@@ -9,11 +9,16 @@ const db = useDatabase();
 const server = createApp(db).listen(0);
 afterAll(() => void server.close());
 
+let auth: Record<string, string>;
+beforeEach(async () => {
+  auth = { Authorization: `Bearer ${(await seedApiKeys(db)).ADMIN}` };
+});
+
 const url = (path: string) => `http://127.0.0.1:${(server.address() as AddressInfo).port}${path}`;
 const post = (path: string, body: string | object, headers: Record<string, string> = {}) =>
   fetch(url(path), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
+    headers: { 'Content-Type': 'application/json', ...auth, ...headers },
     body: typeof body === 'string' ? body : JSON.stringify(body),
   });
 
@@ -47,7 +52,7 @@ it('kesalahan dikembalikan sebagai JSON yang bisa dibaca mesin', async () => {
   expect(invalid.status).toBe(400);
   expect(await invalid.json()).toMatchObject({ error: { code: 'INVALID_REQUEST', details: [{ path: 'pin' }] } });
 
-  expect((await fetch(url('/api/orders/00000000-0000-4000-8000-000000000000'))).status).toBe(404);
+  expect((await fetch(url('/api/orders/00000000-0000-4000-8000-000000000000'), { headers: auth })).status).toBe(404);
   expect((await fetch(url('/api/tidak-ada'))).status).toBe(404);
   expect(await (await post('/api/verify', '{')).json()).toMatchObject({ error: { code: 'INVALID_JSON' } });
 });

@@ -50,6 +50,14 @@ export const config = {
     maxUnprovenClaimsPerMonth: num('LOYALTY_MAX_UNPROVEN_CLAIMS_PER_MONTH', 5),
   },
 
+  /** Hanya untuk endpoint konsumen yang publik: verifikasi, klaim poin, tukar voucher. */
+  rateLimit: {
+    perDevicePerMinute: num('RATE_LIMIT_PER_DEVICE_PER_MINUTE', 30),
+    perIpPerMinute: num('RATE_LIMIT_PER_IP_PER_MINUTE', 300),
+  },
+  /** Jumlah proxy di depan API. 0 = alamat koneksi dipakai apa adanya, X-Forwarded-For diabaikan. */
+  trustProxyHops: num('TRUST_PROXY_HOPS', 0),
+
   /** Masa berlaku voucher iklan: cukup untuk satu kunjungan belanja berikutnya. */
   voucherDays: num('MARKETING_VOUCHER_DAYS', 14),
 };

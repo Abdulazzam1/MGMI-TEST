@@ -1,4 +1,5 @@
 import type { Db } from './db/pool.js';
+import { createApiKey, ROLES } from './services/api-keys.js';
 import { produceBatch, receivePallet, shipCartons } from './services/serials.js';
 
 const REGIONS: [code: string, name: string, lat: number, lng: number][] = [
@@ -43,6 +44,15 @@ export async function seedMasterData(db: Db): Promise<void> {
     );
     for (const region of l.territory ?? []) await db.query('INSERT INTO territories VALUES ($1, $2)', [rows[0].id, region]);
   }
+}
+
+/** Satu key acak per role, untuk dev, demo, dan tes. Tidak pernah dipanggil di production. */
+export async function seedApiKeys(db: Db): Promise<Record<(typeof ROLES)[number], string>> {
+  const keys = {} as Record<(typeof ROLES)[number], string>;
+  for (const role of ROLES) {
+    keys[role] = await createApiKey(db, { name: `contoh-${role}`, role, ...(role === 'STORE_DEVICE' && { store: 'STR-BDG' }) });
+  }
+  return keys;
 }
 
 export interface Unit {

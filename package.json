@@ -12,6 +12,7 @@
     "start": "node --env-file-if-exists=.env dist/server.js",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
+    "create-key": "tsx --env-file-if-exists=.env src/create-key.ts",
     "demo": "tsx scripts/demo.ts",
     "test": "vitest run",
     "test:watch": "vitest"

@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { startEmbeddedPostgres } from '../src/db/embedded.js';
 import { createPool, ensureSchema } from '../src/db/pool.js';
 import { createApp } from '../src/http/app.js';
-import { seedMasterData, supply, type Unit } from '../src/seed.js';
+import { seedApiKeys, seedMasterData, supply, type Unit } from '../src/seed.js';
 
 const OAT = { sku: 'FN-OAT-500', barcode: '8990000000017', price: 285_000 };
 const SEMARANG = { lat: -6.97, lng: 110.42 };
@@ -18,13 +18,14 @@ const postgres = process.env.DATABASE_URL ? null : await startEmbeddedPostgres()
 const db = createPool(process.env.DATABASE_URL || postgres!.url, 60);
 await ensureSchema(db);
 await seedMasterData(db);
+const keys = await seedApiKeys(db);
 const server = createApp(db).listen(0);
 const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
 async function call(method: 'GET' | 'POST', path: string, body?: unknown, headers: Record<string, string> = {}) {
   const response = await fetch(base + path, {
     method,
-    headers: { 'Content-Type': 'application/json', ...headers },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keys.ADMIN}`, ...headers },
     ...(body !== undefined && { body: JSON.stringify(body) }),
   });
   return { status: response.status, body: await response.json() };
