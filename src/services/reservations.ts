@@ -185,7 +185,8 @@ export async function displaceReservations(
   return results;
 }
 
-const note = (tx: Tx, orderId: string, status: OrderStatus, text: string) =>
+/** Catatan di riwayat order tanpa mengubah statusnya. */
+export const note = (tx: Tx, orderId: string, status: OrderStatus, text: string) =>
   tx.query('INSERT INTO order_events (order_id, from_status, to_status, note) VALUES ($1, $2, $2, $3)', [
     orderId,
     status,

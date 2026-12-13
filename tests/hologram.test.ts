@@ -19,7 +19,7 @@ async function soldUnit(): Promise<Unit> {
 }
 
 describe('state machine serial', () => {
-  it('hanya 4 transisi maju yang sah, dan trigger database sepakat untuk ke-20 pasangan status', async () => {
+  it('hanya 4 transisi maju dan 3 transisi retur yang sah, dan trigger database sepakat untuk ke-30 pasangan status', async () => {
     const [unit] = await supply(db, OAT, 'STR-BDG', 1, 1);
     const allowed: string[] = [];
     const tx = await db.connect();
@@ -49,7 +49,10 @@ describe('state machine serial', () => {
     } finally {
       tx.release();
     }
-    expect(allowed).toEqual(['produced->in_warehouse', 'in_warehouse->distributed', 'distributed->sold', 'sold->verified']);
+    expect(allowed).toEqual([
+      'produced->in_warehouse', 'in_warehouse->distributed', 'distributed->sold',
+      'sold->verified', 'sold->returned', 'verified->returned', 'returned->in_warehouse',
+    ]);
   });
 
   it('riwayat satu unit lengkap dari pabrik sampai konsumen, termasuk karton dan pallet asalnya', async () => {

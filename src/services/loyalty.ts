@@ -132,6 +132,19 @@ export async function settleClaims(tx: Tx, serial: SerialRow, owner: OwnerScan |
 }
 
 /**
+ * Barang kembali, poinnya ikut kembali. Bila sudah telanjur ditukar, saldonya menjadi
+ * minus: membeli, menukar poin, lalu meretur tidak menghasilkan hadiah gratis.
+ */
+export async function reverseEarn(tx: Tx, serialId: number): Promise<number> {
+  const { rows } = await tx.query(
+    `UPDATE point_ledger SET status = 'rejected', rejected_reason = 'RETURNED'
+     WHERE serial_id = $1 AND points > 0 AND status IN ('pending', 'active') RETURNING points`,
+    [serialId],
+  );
+  return (rows[0]?.points as number | undefined) ?? 0;
+}
+
+/**
  * Dijalankan berkala: mengaktifkan poin yang masa tunggunya lewat atau yang anomalinya
  * sudah ditutup. Tiap unit dikunci lebih dulu, supaya klaim ganda yang sedang masuk pada
  * detik yang sama tidak terlewat.

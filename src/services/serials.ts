@@ -61,11 +61,12 @@ export async function transitionSerials(
     `UPDATE serials SET
        status              = $2::serial_status,
        current_location_id = coalesce($4, current_location_id),
-       sold_at             = CASE WHEN $2 = 'sold' THEN $5::timestamptz ELSE sold_at END,
-       sold_channel        = CASE WHEN $2 = 'sold' THEN $6 ELSE sold_channel END,
-       sold_ref            = CASE WHEN $2 = 'sold' THEN $7 ELSE sold_ref END,
-       verified_at         = CASE WHEN $2 = 'verified' THEN $5::timestamptz ELSE verified_at END,
-       verified_device_id  = CASE WHEN $2 = 'verified' THEN $8 ELSE verified_device_id END
+       -- Retur mengosongkan jejak penjualannya di sini; riwayatnya tetap di serial_events dan returns.
+       sold_at             = CASE $2 WHEN 'sold' THEN $5::timestamptz WHEN 'returned' THEN NULL ELSE sold_at END,
+       sold_channel        = CASE $2 WHEN 'sold' THEN $6 WHEN 'returned' THEN NULL ELSE sold_channel END,
+       sold_ref            = CASE $2 WHEN 'sold' THEN $7 WHEN 'returned' THEN NULL ELSE sold_ref END,
+       verified_at         = CASE $2 WHEN 'verified' THEN $5::timestamptz WHEN 'returned' THEN NULL ELSE verified_at END,
+       verified_device_id  = CASE $2 WHEN 'verified' THEN $8 WHEN 'returned' THEN NULL ELSE verified_device_id END
      WHERE id = ANY($1) AND status = $3::serial_status`,
     [
       ids,
@@ -313,7 +314,9 @@ export async function setQuarantine(db: Db, codes: string[], quarantined: boolea
     for (const code of new Set(codes)) {
       const serial = serials.get(code);
       const inStock = serial && serial.locationId !== null && ['in_warehouse', 'distributed'].includes(serial.status);
-      if (!inStock || serial.quarantined === quarantined) {
+      // Unit retur yang kode gosoknya sudah terpakai tidak pernah boleh kembali ke rak.
+      const neverSellable = !quarantined && serial && (await wasReturnedOpened(tx, serial.id));
+      if (!inStock || serial.quarantined === quarantined || neverSellable) {
         skipped.push(code);
         continue;
       }
@@ -337,6 +340,17 @@ export async function setQuarantine(db: Db, codes: string[], quarantined: boolea
     }
     return { quarantined, reason, changed, skipped };
   });
+}
+
+/** Kode gosok yang benar hanya bisa diketahui dengan membuka segel. */
+export async function isPinUsed(tx: Tx, serialId: number): Promise<boolean> {
+  const { rowCount } = await tx.query("SELECT 1 FROM scans WHERE serial_id = $1 AND pin_result = 'ok' LIMIT 1", [serialId]);
+  return rowCount !== 0;
+}
+
+async function wasReturnedOpened(tx: Tx, serialId: number): Promise<boolean> {
+  const { rowCount } = await tx.query('SELECT 1 FROM returns WHERE serial_id = $1 LIMIT 1', [serialId]);
+  return rowCount !== 0 && (await isPinUsed(tx, serialId));
 }
 
 /** Silsilah lengkap satu unit: dari karton/pallet/batch sampai setiap perpindahannya. */

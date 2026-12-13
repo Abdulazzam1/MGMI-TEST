@@ -1,3 +1,4 @@
+import { config } from '../config.js';
 import type { Db, Tx } from '../db/pool.js';
 import { withTransaction } from '../db/pool.js';
 import { parseQr, payloadHash } from '../lib/crypto.js';
@@ -140,7 +141,7 @@ async function applyTransaction(tx: Tx, store: Store, deviceId: string, txn: Pos
       await report('UNKNOWN_SERIAL', 'high', item.serial, { barcode: item.barcode });
       return 'unknown_serial';
     }
-    if (serial.status === 'sold' || serial.status === 'verified') {
+    if (serial.status === 'sold' || serial.status === 'verified' || (await returnedAfter(tx, serial.id, soldAt))) {
       // Unit fisik yang sama tidak mungkin terjual dua kali. Stok tidak dipotong lagi;
       // pelanggan mungkin tertagih dua kali, dan itu yang harus diperiksa manusia.
       await report('SERIAL_ALREADY_SOLD', 'high', serial.code, { unitPriceIdr: item.unitPriceIdr });
@@ -184,6 +185,18 @@ async function applyTransaction(tx: Tx, store: Store, deviceId: string, txn: Pos
     await settleClaims(tx, serial, await settlePendingOwnerScan(tx, serial, soldAt));
     return 'sold';
   }
+}
+
+/**
+ * Struk yang lebih tua daripada returnya pasti menceritakan penjualan yang sudah
+ * dikembalikan (misalnya antrean tablet kedua yang baru tersambung), bukan penjualan baru.
+ */
+async function returnedAfter(tx: Tx, serialId: number, soldAt: Date): Promise<boolean> {
+  const { rowCount } = await tx.query(
+    'SELECT 1 FROM returns WHERE serial_id = $1 AND returned_at > $2::timestamptz + make_interval(mins => $3::int) LIMIT 1',
+    [serialId, soldAt, config.clockSkewMinutes],
+  );
+  return rowCount !== 0;
 }
 
 async function replay(tx: Tx, store: Store, txn: PosTransaction, hash: string): Promise<SyncResult> {

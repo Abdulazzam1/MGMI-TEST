@@ -7,10 +7,10 @@
 --     yang sama, dan selisihnya bisa diaudit (lihat view stock_drift).
 --  2. Aturan yang tidak boleh dilanggar ditegakkan di database (CHECK, UNIQUE,
 --     trigger), bukan hanya di kode aplikasi.
---  3. Riwayat bersifat append-only: serial_events, stock_ledger, order_events.
+--  3. Riwayat bersifat append-only: serial_events, stock_ledger, order_events, returns.
 -- =============================================================================
 
-CREATE TYPE serial_status   AS ENUM ('produced', 'in_warehouse', 'distributed', 'sold', 'verified');
+CREATE TYPE serial_status   AS ENUM ('produced', 'in_warehouse', 'distributed', 'sold', 'verified', 'returned');
 CREATE TYPE order_status    AS ENUM ('created', 'paid', 'allocated', 'fulfilled', 'cancelled');
 CREATE TYPE location_type   AS ENUM ('WAREHOUSE', 'HUB', 'STORE', 'DISTRIBUTOR', 'MODERN_TRADE');
 CREATE TYPE reservation_status AS ENUM ('held', 'allocated', 'consumed', 'released');
@@ -117,6 +117,10 @@ BEGIN
     OR (OLD.status = 'in_warehouse' AND NEW.status = 'distributed')
     OR (OLD.status = 'distributed'  AND NEW.status = 'sold')
     OR (OLD.status = 'sold'         AND NEW.status = 'verified')
+    -- Satu-satunya jalan mundur: retur. Dari sini unit harus masuk lewat gudang lagi.
+    OR (OLD.status = 'sold'         AND NEW.status = 'returned')
+    OR (OLD.status = 'verified'     AND NEW.status = 'returned')
+    OR (OLD.status = 'returned'     AND NEW.status = 'in_warehouse')
   ) THEN
     RAISE EXCEPTION 'ILLEGAL_SERIAL_TRANSITION: % -> % (serial %)', OLD.status, NEW.status, OLD.code
       USING ERRCODE = 'check_violation';
@@ -318,10 +322,11 @@ CREATE TABLE pos_transaction_items (
   serial_code    text NOT NULL,
   serial_id      bigint REFERENCES serials (id),
   unit_price_idr bigint NOT NULL CHECK (unit_price_idr >= 0),
-  outcome        text NOT NULL CHECK (outcome IN ('sold', 'already_sold', 'unknown_serial', 'not_received')),
+  -- 'returned' = dulunya 'sold', lalu barangnya dikembalikan.
+  outcome        text NOT NULL CHECK (outcome IN ('sold', 'already_sold', 'unknown_serial', 'not_received', 'returned')),
   PRIMARY KEY (client_txn_id, line_no)
 );
--- Satu unit fisik hanya bisa memotong stok satu kali lewat POS.
+-- Satu unit fisik hanya bisa memotong stok satu kali lewat POS, kecuali sudah diretur.
 CREATE UNIQUE INDEX pos_items_serial_sold_once ON pos_transaction_items (serial_id) WHERE outcome = 'sold';
 
 CREATE TABLE payments (
@@ -337,6 +342,27 @@ CREATE TABLE payments (
 );
 CREATE UNIQUE INDEX payments_one_per_order ON payments (order_id) WHERE status = 'captured';
 CREATE UNIQUE INDEX payments_one_per_pos   ON payments (client_txn_id);
+
+-- ---------------------------------------------------------------------- Retur --
+
+CREATE TABLE returns (
+  id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  serial_id     bigint NOT NULL REFERENCES serials (id),
+  order_id      uuid REFERENCES orders (id),
+  client_txn_id uuid REFERENCES pos_transactions (client_txn_id),
+  location_id   bigint NOT NULL REFERENCES locations (id),
+  condition     text NOT NULL CHECK (condition IN ('SEALED', 'OPENED', 'DAMAGED')),  -- menurut petugas
+  disposition   text NOT NULL CHECK (disposition IN ('restocked', 'quarantined')),   -- keputusan sistem
+  reason        text NOT NULL,
+  refund_idr    bigint NOT NULL CHECK (refund_idr >= 0),
+  returned_at   timestamptz NOT NULL DEFAULT now(),
+  CHECK (num_nonnulls(order_id, client_txn_id) = 1),
+  CHECK (disposition = 'quarantined' OR condition = 'SEALED'),
+  -- Satu penjualan hanya bisa di-refund sekali, walau unitnya kelak terjual dan diretur lagi.
+  UNIQUE (serial_id, order_id),
+  UNIQUE (serial_id, client_txn_id)
+);
+CREATE INDEX returns_order_idx ON returns (order_id) WHERE order_id IS NOT NULL;
 
 -- ---------------------------------------------------- Atribusi iklan (Kasus 3) --
 
@@ -445,6 +471,8 @@ END $$;
 CREATE TRIGGER serial_events_append_only BEFORE UPDATE OR DELETE ON serial_events
   FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
 CREATE TRIGGER stock_ledger_append_only BEFORE UPDATE OR DELETE ON stock_ledger
+  FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
+CREATE TRIGGER returns_append_only BEFORE UPDATE OR DELETE ON returns
   FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
 CREATE TRIGGER order_events_append_only BEFORE UPDATE OR DELETE ON order_events
   FOR EACH ROW EXECUTE FUNCTION forbid_mutation();

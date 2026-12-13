@@ -27,6 +27,7 @@ export interface Movement {
     | 'ORDER_FULFILLED'
     | 'POS_SALE'
     | 'INFERRED_SALE'
+    | 'CUSTOMER_RETURN'
     | 'QUARANTINE'
     | 'QUARANTINE_RELEASED';
   refType: string;

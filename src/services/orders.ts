@@ -302,7 +302,7 @@ export async function getOrder(db: Db, id: string) {
     [id],
   );
   if (!order.rows[0]) throw notFound(`Order ${id}`);
-  const [lines, reservations, payments, events, units] = await Promise.all([
+  const [lines, reservations, payments, events, units, returns] = await Promise.all([
     db.query(
       `SELECT p.sku, l.qty, l.unit_price_idr AS "unitPriceIdr"
        FROM order_lines l JOIN products p ON p.id = l.product_id WHERE l.order_id = $1 ORDER BY p.sku`, [id]),
@@ -313,6 +313,9 @@ export async function getOrder(db: Db, id: string) {
       'SELECT provider_ref AS "providerRef", method, amount_idr AS "amountIdr", status FROM payments WHERE order_id = $1 ORDER BY id', [id]),
     db.query('SELECT from_status AS "from", to_status AS "to", note, at FROM order_events WHERE order_id = $1 ORDER BY id', [id]),
     db.query('SELECT code FROM serials WHERE sold_ref = $1 ORDER BY code', [`order:${id}`]),
+    db.query(
+      `SELECT s.code AS serial, r.condition, r.disposition, r.refund_idr AS "refundIdr", r.returned_at AS "returnedAt"
+       FROM returns r JOIN serials s ON s.id = r.serial_id WHERE r.order_id = $1 ORDER BY r.id`, [id]),
   ]);
   return {
     ...order.rows[0],
@@ -320,6 +323,7 @@ export async function getOrder(db: Db, id: string) {
     reservations: reservations.rows,
     payments: payments.rows,
     units: units.rows.map((row) => row.code as string),
+    returns: returns.rows,
     history: events.rows,
   };
 }

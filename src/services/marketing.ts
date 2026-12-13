@@ -159,7 +159,9 @@ export async function attributionReport(db: Db, campaign: string, from: string, 
       `WITH ${BOUNDS}
        SELECT coalesce(sc.region_code, v.region_code) AS region, count(*)::int AS units
        FROM voucher_claims v JOIN ad_touchpoints a ON a.click_id = v.click_id LEFT JOIN scans sc ON sc.id = v.scan_id, bounds b
-       WHERE a.campaign = $3 AND v.redeemed_at >= b.start_at AND v.redeemed_at < b.end_at GROUP BY 1 ORDER BY 1`,
+       WHERE a.campaign = $3 AND v.redeemed_at >= b.start_at AND v.redeemed_at < b.end_at
+         AND NOT EXISTS (SELECT 1 FROM returns r WHERE r.serial_id = v.serial_id)
+       GROUP BY 1 ORDER BY 1`,
       [from, to, campaign],
     ),
     db.query(

@@ -8,6 +8,7 @@ import * as loyalty from '../services/loyalty.js';
 import * as marketing from '../services/marketing.js';
 import * as orders from '../services/orders.js';
 import * as pos from '../services/pos.js';
+import { createReturn } from '../services/returns.js';
 import * as serials from '../services/serials.js';
 import { verifyScan } from '../services/verification.js';
 import { assertOwnStore, createAllow, createRateLimit } from './guards.js';
@@ -64,6 +65,7 @@ const schemas = {
   }),
   payment: z.object({ providerRef: text, amountIdr: rupiah, method: text }),
   cancel: z.object({ reason: text }),
+  return: z.object({ serial: text, location: text, condition: z.enum(['SEALED', 'OPENED', 'DAMAGED']), reason: text }),
   sync: z.object({
     store: text,
     deviceId: text,
@@ -164,6 +166,12 @@ export function createApp(db: Db, options: { rateLimit?: typeof config.rateLimit
   });
   app.post('/api/orders/:id/cancel', allow('CS'), async (req, res) => {
     res.json(await orders.cancelOrder(db, id(req), schemas.cancel.parse(req.body).reason));
+  });
+
+  app.post('/api/returns', allow('WAREHOUSE', 'CS'), async (req, res) => {
+    const result = await createReturn(db, idempotencyKey(req), schemas.return.parse(req.body));
+    await orders.retryPaidOrders(db);
+    sendIdempotent(res, result);
   });
 
   // -------------------------------------------------------- Pilar C: POS OwnStore --
