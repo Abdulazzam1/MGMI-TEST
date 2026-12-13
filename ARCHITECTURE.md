@@ -13,41 +13,50 @@ Dokumen ini menjelaskan bentuk sistem, skema data, dan alasan di balik setiap ke
 | Idempotensi | Kunci unik di transaksi yang sama dengan efeknya | Tidak ada celah antara "sudah diproses" dan "sudah dicatat" |
 | Penjualan offline | Diterima sebagai **fakta**, tidak pernah ditolak | Barang dan uang sudah berpindah tangan; server hanya bisa menyesuaikan diri |
 | Keaslian produk | QR bertanda tangan + kode gosok di dalam segel | QR membuktikan asal, kode gosok membuktikan kepemilikan |
+| Akses | API key per klien dengan role; perangkat kasir terikat ke satu toko | Satu tablet yang hilang tidak membuka seluruh sistem |
 
 ## Komponen
 
 ```mermaid
 flowchart LR
   subgraph Klien
-    C[Konsumen<br/>scan hologram]
+    C[Konsumen<br/>scan, poin, voucher]
+    I[Halaman promo iklan]
     M[D2C & marketplace]
     P[POS OwnStore<br/>antrean offline]
     W[Gudang & logistik]
     O[Tim supply chain & CS]
   end
 
+  C --> Q[Pembatas laju<br/>per perangkat & IP]
+  I & M & P & W & O --> G[API key + role]
+
   subgraph API[API Express + TypeScript]
     V[Verifikasi<br/>& radar anti-fraud]
+    U[Poin loyalti]
+    A[Voucher & atribusi iklan]
+    T[Retur per serial]
     S[Serial & agregasi<br/>pallet, karton, unit]
     R[Order & reservasi]
     Y[Sync POS<br/>& rekonsiliasi]
     K[Command center]
-    J[Penyapu berkala<br/>hold kedaluwarsa, alokasi ulang]
+    J[Penyapu berkala<br/>hold kedaluwarsa, alokasi ulang,<br/>poin jatuh tempo]
   end
 
   L[[Mesin stok<br/>satu-satunya pintu ubah stok]]
   D[(PostgreSQL 17)]
 
-  C --> V
-  W --> S
-  M --> R
-  P --> Y
-  O --> K
+  Q --> U & A --> V
+  Q --> V
+  G --> S & R & Y & K & T & A
+  Y --> U
+  T --> U
+  T --> L
   V --> L
   S --> L
   R --> L
   Y --> L
-  J --> R
+  J --> R & U
   L --> D
   K --> D
 ```
@@ -56,11 +65,12 @@ Semua perubahan stok melewati [`stock.ts`](src/services/stock.ts), dan semua per
 
 | Berkas | Isi |
 |---|---|
-| [`src/domain/`](src/domain) | Aturan murni tanpa database: dua state machine dan aturan anomali |
+| [`src/domain/`](src/domain) | Aturan murni tanpa database: dua state machine, aturan anomali, rumus atribusi iklan |
 | [`src/services/`](src/services) | Alur bisnis; setiap fungsi tulis = satu transaksi |
 | [`src/lib/`](src/lib) | Idempotensi, tanda tangan hologram, jarak geografis |
 | [`src/db/`](src/db) | Pool, transaksi dengan pengulangan otomatis, PostgreSQL bawaan |
-| [`src/http/app.ts`](src/http/app.ts) | Validasi masukan (Zod) dan pemetaan error |
+| [`src/http/app.ts`](src/http/app.ts) | Daftar endpoint beserta role-nya, validasi masukan (Zod), dan pemetaan error |
+| [`src/http/guards.ts`](src/http/guards.ts) | Pemeriksaan API key, role, toko, dan pembatas laju |
 | [`db/schema.sql`](db/schema.sql) | Skema, constraint, trigger, dan view audit |
 
 ### Kenapa bukan microservices
@@ -90,7 +100,7 @@ erDiagram
     bigint id PK
     text code UK "acak, tidak berurutan"
     bigint carton_id FK "karton ASAL, tetap"
-    enum status "produced .. verified"
+    enum status "produced .. verified, returned"
     bigint current_location_id FK
     bool quarantined
     timestamptz sold_at
@@ -168,7 +178,56 @@ erDiagram
   }
 ```
 
-Tabel `idempotency_keys` berdiri sendiri, jadi tidak digambar. Skema lengkap beserta penjelasan per kolom ada di [`db/schema.sql`](db/schema.sql).
+**Poin, iklan, dan retur**
+
+```mermaid
+erDiagram
+  LOYALTY_ACCOUNTS ||--o{ POINT_LEDGER : "saldo = jumlah"
+  SERIALS ||--o{ POINT_LEDGER : "maks. 1 yang berlaku"
+  LOYALTY_ACCOUNTS ||--o{ SCANS : "klaim lewat"
+  SERIALS ||--o{ RETURNS : "1 per penjualan"
+  ORDERS ||--o{ RETURNS : ""
+  POS_TRANSACTIONS ||--o{ RETURNS : ""
+  AD_TOUCHPOINTS ||--o{ VOUCHER_CLAIMS : menerbitkan
+  VOUCHER_CLAIMS |o--o| SERIALS : "ditukar dengan"
+  REGIONS ||--o{ AD_SPEND_DAILY : ""
+  REGIONS ||--o{ AD_EXPERIMENT_PAIRS : "iklan vs pembanding"
+  LOCATIONS ||--o{ DC_ORDERS_WEEKLY : "sell-in"
+
+  LOYALTY_ACCOUNTS {
+    uuid id PK
+    text phone_hash UK "HMAC, bukan nomornya"
+  }
+  POINT_LEDGER {
+    uuid account_id FK
+    bigint serial_id FK "NULL untuk penukaran"
+    int points "positif dapat, negatif tukar"
+    text status "pending, active, rejected, expired"
+    text proof "sale, waiting_period"
+    timestamptz available_at
+  }
+  RETURNS {
+    bigint serial_id FK
+    uuid order_id FK "atau client_txn_id"
+    text condition "menurut petugas"
+    text disposition "keputusan sistem"
+    bigint refund_idr
+  }
+  VOUCHER_CLAIMS {
+    text code PK
+    text click_id FK
+    text phone_hash
+    bigint serial_id UK "satu unit, satu voucher"
+    timestamptz expires_at
+  }
+  AD_TOUCHPOINTS {
+    text click_id PK
+    text campaign
+    text creative
+  }
+```
+
+Tabel `idempotency_keys` dan `api_keys` berdiri sendiri, jadi tidak digambar. Skema lengkap beserta penjelasan per kolom ada di [`db/schema.sql`](db/schema.sql).
 
 ### Pilihan desain data yang perlu dijelaskan
 
@@ -203,10 +262,15 @@ stateDiagram-v2
   in_warehouse --> distributed : surat jalan / kurir
   distributed --> sold : POS, order, atau scan pemilik
   sold --> verified : kode gosok benar
+  sold --> returned : retur
+  verified --> returned : retur
+  returned --> in_warehouse : diterima kembali
   verified --> [*]
 ```
 
-Alurnya linear, tanpa jalan mundur. Aturan ini ditulis di TypeScript supaya pesan errornya jelas, dan diulang sebagai trigger PostgreSQL supaya `UPDATE` manual pun tidak bisa melompat. Satu tes memastikan keduanya sepakat untuk semua 20 pasangan status.
+Alurnya linear, dan satu-satunya jalan mundur adalah retur. Aturan ini ditulis di TypeScript supaya pesan errornya jelas, dan diulang sebagai trigger PostgreSQL supaya `UPDATE` manual pun tidak bisa melompat. Satu tes memastikan keduanya sepakat untuk semua 30 pasangan status.
+
+`returned` hanya dilewati, tidak pernah menjadi status akhir: dalam transaksi yang sama unit masuk lagi lewat `in_warehouse`, dan bila diterima di toko atau hub lanjut ke `distributed` seperti barang kiriman. Tidak ada jalan pintas dari `returned` ke `sold`.
 
 **Karantina dan kecurigaan bukan status**, melainkan atribut terpisah, karena bisa terjadi di tahap mana pun. Bila dijadikan status, kita kehilangan informasi sedang di tahap mana unit itu sebelum ditahan.
 
@@ -248,7 +312,7 @@ Level isolasinya `READ COMMITTED`. `SERIALIZABLE` juga benar, tetapi di baris ya
 Deadlock terjadi bila dua transaksi mengunci hal yang sama dengan urutan berbeda. Seluruh aplikasi memakai satu urutan:
 
 ```
-kunci idempotensi → order → stok (product_id, location_id) → serial (id)
+kunci idempotensi → order → stok (product_id, location_id) → serial (id) → akun poin / voucher
 ```
 
 Ada satu tempat yang harus melanggarnya: sync POS sudah memegang stok ketika perlu menggeser reservasi milik order online. Di sana dipakai `FOR UPDATE SKIP LOCKED`: order yang sedang diproses dilewati, tidak ditunggu. Bila yang tersisa tidak cukup, seluruh transaksi diulang. Deadlock yang tetap lolos diulang otomatis hingga lima kali oleh `withTransaction`.
@@ -317,6 +381,40 @@ Empat lapis yang mencegah potong stok atau tagihan ganda, masing-masing untuk ke
 
 Server **tidak pernah menagih** saat sync. Ia hanya mencatat pembayaran yang sudah terjadi di kasir.
 
+## Retur
+
+Satu panggilan `POST /api/returns` untuk satu serial mengubah semuanya dalam **satu transaksi**: status serial, stok dan ledger, catatan refund, dan poin loyalti.
+
+| Pertanyaan | Keputusan |
+|---|---|
+| Boleh dijual lagi? | Hanya bila petugas menyatakan segel utuh **dan** kode gosoknya belum pernah dipakai **dan** unitnya tidak sedang ditarik. Selain itu masuk karantina |
+| Bisakah karantinanya dilepas? | Ya, bila hanya kemasan luarnya yang rusak. Tidak, bila kode gosoknya sudah terpakai: pembeli berikutnya akan menerima produk yang segelnya bekas dibuka |
+| Berapa yang dikembalikan? | Harga di struk atau order aslinya, bukan harga hari ini |
+| Bagaimana mencegah refund ganda? | `Idempotency-Key` untuk kiriman ulang, kunci baris serial untuk dua petugas bersamaan, dan `UNIQUE (serial, penjualan)` di database |
+| Siapa yang mengirim uangnya? | Manusia, lewat tiket `REFUND_REQUIRED`. Sistem hanya mencatat kewajibannya, sama seperti pembatalan order |
+
+Dua akibat yang mudah terlewat. Baris penjualan POS lamanya ditandai `returned`, supaya unit yang layak jual bisa terjual lagi tanpa melonggarkan aturan "satu unit terjual sekali". Struk yang lebih tua daripada returnya tetapi baru ter-sync belakangan dibaca sebagai salinan penjualan lama, bukan penjualan baru.
+
+Unit yang dibeli di Indomaret atau distributor ditolak, karena uangnya tidak pernah kami terima.
+
+## Autentikasi dan otorisasi
+
+Setiap klien memakai `Authorization: Bearer <key>`. Key berisi 256 bit acak; database hanya menyimpan SHA-256-nya, dan pencabutan berlaku seketika karena key diperiksa di setiap permintaan.
+
+| Role | Boleh |
+|---|---|
+| `WAREHOUSE` | Terima pallet, kirim, karantina, alokasi dan kirim order, retur, stok, diversi |
+| `STORE_DEVICE` | Sync, detak, validasi unit, dan snapshot, **hanya untuk tokonya sendiri** |
+| `CS` | Buat dan batalkan order, retur, poin, peninjauan klaim, tiket anomali dan rekonsiliasi |
+| `MARKETING` | Klik iklan, voucher, laporan atribusi |
+| `ADMIN` | Semuanya, termasuk produksi batch dan pencatatan pembayaran |
+
+Dua pembatasan yang disengaja: jawaban produksi batch memuat semua kode gosok, jadi petugas gudang tidak boleh memanggilnya; dan CS bisa membatalkan order, tetapi tidak bisa menyatakannya lunas.
+
+Tiga endpoint konsumen tetap publik: verifikasi, klaim poin, dan penukaran voucher. Pembeli tidak mungkin diberi key. Pengamannya adalah kode gosok, batas salah PIN, dan pembatas laju 30 per perangkat serta 300 per IP per menit. Batas per IP sengaja longgar karena pelanggan seluler berbagi alamat.
+
+Satu tes mengambil daftar endpoint langsung dari router dan memastikan semuanya, kecuali empat yang memang publik (tiga di atas ditambah `/healthz`), menolak permintaan tanpa key. Endpoint baru yang lupa dijaga membuat tes itu merah.
+
 ## Verifikasi hologram
 
 Setiap kemasan punya dua kode:
@@ -370,11 +468,13 @@ Stok di distributor dan modern trade ditandai `estimated: true`. Angkanya adalah
 
 ## Batas skala dan langkah berikutnya
 
-Semua order untuk satu SKU di satu gudang diproses bergiliran. Itu harga dari jaminan anti-overselling. Belum ada uji beban, jadi angka throughput-nya belum diketahui. Bila satu SKU menjadi titik macet, urutan langkahnya:
+Semua order untuk satu SKU diproses bergiliran. Itu harga dari jaminan anti-overselling, dan sudah diukur: di satu laptop, satu SKU sanggup sekitar **600 order diterima per detik**, sedangkan beban yang sama di 20 SKU sekitar 1,8 kali lebih cepat. Tidak ada overselling di semua pengukuran. Rincian dan batas pengukurannya ada di [docs/LOAD_TEST.md](docs/LOAD_TEST.md).
 
-1. Ukur dulu waktu tunggu lock per SKU.
-2. Persingkat transaksi: validasi dan pembacaan harga dipindah ke luar lock.
-3. Pecah baris stok SKU panas menjadi beberapa ember, lalu gabungkan saat menipis.
-4. Antrean per SKU di depan database untuk flash sale yang terjadwal.
+Bila satu SKU menjadi titik macet, urutan langkahnya:
+
+1. Tolak tanpa mengunci bila ATP sudah nol.
+2. Batasi jumlah order yang diproses bersamaan per SKU. Menambah koneksi database justru memperburuk p99.
+3. Persingkat transaksi dengan menggabungkan beberapa perintah SQL.
+4. Pecah baris stok SKU panas menjadi beberapa ember, atau pasang antrean per SKU untuk flash sale yang terjadwal.
 
 `scans`, `serial_events`, dan `stock_ledger` hanya bertambah. Ketiganya dipartisi per bulan sebelum mencapai puluhan juta baris, dan laporan berat dipindahkan ke replika baca.

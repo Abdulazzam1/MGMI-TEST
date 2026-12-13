@@ -105,6 +105,7 @@ stateDiagram-v2
   terkunci --> tertunda : kode gosok benar
   tertunda --> aktif : bukti jual ada dan tidak ada anomali
   tertunda --> ditolak : terbukti fraud
+  aktif --> ditolak : barang diretur
   aktif --> ditukar
   aktif --> kedaluwarsa
 ```
@@ -117,20 +118,23 @@ Bukti jualnya berbeda per kanal, dan ini bagian yang paling sering terlewat:
 | D2C / marketplace | Serial tercatat di order yang dikirim | Langsung |
 | Indomaret, distributor | Tidak ada data penjualan | Setelah masa tunggu 7 hari, dengan batas klaim per akun |
 
-**3. Satu unit, satu klaim, selamanya.** Baris serial dikunci saat diklaim dan statusnya hanya bisa maju. Di prototipe, 20 perangkat yang mengirim kode gosok yang sama secara bersamaan menghasilkan tepat satu pemilik. Rancangan tabel poinnya menambahkan pengaman kedua di database:
+**3. Satu unit, satu klaim.** Baris serial dikunci saat diklaim. Di prototipe, 20 klaim bersamaan dengan kode gosok yang sama menghasilkan tepat satu baris poin. Tabelnya menambahkan pengaman kedua di database (ringkasan dari [`db/schema.sql`](db/schema.sql)):
 
 ```sql
-CREATE TABLE loyalty_ledger (          -- rancangan, belum diimplementasikan
-  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  member_id    bigint NOT NULL,
+CREATE TABLE point_ledger (
+  account_id   uuid NOT NULL REFERENCES loyalty_accounts (id),
   serial_id    bigint REFERENCES serials (id),  -- NULL untuk penukaran
   points       int NOT NULL,                    -- positif = dapat, negatif = tukar
-  status       text NOT NULL CHECK (status IN ('pending', 'active', 'rejected')),
+  status       text NOT NULL,                   -- pending, active, rejected, expired
+  proof        text,                            -- sale, atau waiting_period (kanal tanpa data)
   available_at timestamptz NOT NULL
+  -- …
 );
-CREATE UNIQUE INDEX one_claim_per_unit ON loyalty_ledger (serial_id)
+CREATE UNIQUE INDEX point_one_earn_per_serial ON point_ledger (serial_id)
   WHERE points > 0 AND status <> 'rejected';
 ```
+
+**4. Saldo dihitung, tidak disimpan.** Saldo selalu jumlah dari buku besar, dan akunnya dikunci saat menukar. Dua penukaran pada detik yang sama tidak bisa memakai poin yang sama. Bila barangnya diretur, poinnya dibalik. Bila poin itu sudah telanjur ditukar, saldonya menjadi minus, sehingga membeli, menukar poin, lalu meretur tidak menghasilkan hadiah gratis.
 
 ### Bagaimana tiap modus digagalkan
 
@@ -138,10 +142,12 @@ CREATE UNIQUE INDEX one_claim_per_unit ON loyalty_ledger (serial_id)
 |---|---|
 | Kasir memindai QR di rak | Tidak dapat poin, karena tidak punya kode gosok |
 | Kasir menggosok kode di rak | Segel rusak dan terlihat pembeli. Di OwnStore muncul `PIN_BEFORE_SALE` |
-| Oknum menggosok, lalu barang tetap terjual | Klaim sebelum jam jual tidak dihitung, **pembeli asli tetap bisa klaim** |
+| Oknum menggosok, lalu barang tetap terjual | Klaim sebelum jam jual tidak dihitung, **pembeli asli tetap bisa klaim**, juga bila tokonya sedang offline |
+| Segel dibuka di rak Indomaret, pembelinya datang belakangan | Orang kedua yang memegang kode gosok menahan poin orang pertama sampai diputuskan CS. Inilah guna masa tunggu 7 hari |
 | Menebak 6 angka | Terkunci setelah 5 kali salah per perangkat, 20 kali per serial per hari |
 | QR difotokopi ke produk palsu | Kode gosoknya tidak ikut; radar jarak dan jumlah perangkat menyala |
-| Memulung kemasan bekas | Hanya berhasil bila pembeli tidak pernah klaim. Dibatasi per akun per bulan |
+| Memulung kemasan bekas | Hanya berhasil bila pembeli tidak pernah klaim. Di kanal tanpa data dibatasi 5 klaim per akun per 30 hari |
+| Membeli, mengambil poin, lalu meretur | Poin dibalik dalam transaksi yang sama dengan returnya |
 
 Satu kejadian yang tampak seperti fraud padahal bukan: toko sedang offline, pembeli sudah menggosok kode di rumah. Sistem menjawab "menunggu data toko", lalu klaimnya selesai sendiri saat toko sync.
 
@@ -150,6 +156,7 @@ Satu kejadian yang tampak seperti fraud padahal bukan: toko sedang offline, pemb
 - **Ongkos kemasan naik** untuk lapisan gosok dan pencetakan data variabel. Ini perlu penawaran vendor. Bila terlalu mahal, mulai dari SKU premium saja.
 - **Langkah tambahan menurunkan jumlah klaim.** Itu harga dari poin yang bisa dipercaya. Cek keaslian tetap satu langkah tanpa registrasi.
 - **Di Indomaret, pembuka segel belum tentu pembeli.** Orang bisa membukanya di toko tanpa membayar, tetapi itu sudah pencurian, bukan sekadar klik. Untuk hadiah bernilai besar, minta foto struk.
+- **Anomali menahan poin, tidak menghanguskannya.** Pembeli asli yang QR-nya dikloning orang lain ikut tertahan sampai CS memutuskan. Itu pilihan sadar: poin yang telanjur ditukar sulit ditarik kembali, sedangkan poin yang tertahan bisa dilepas kapan saja. Beban kerja CS-nya harus dipantau.
 - **Masa tunggu 7 hari mengecewakan pembeli jujur.** Tampilkan poinnya segera sebagai "tertunda" beserta tanggal aktifnya.
 
 ### Metrik
@@ -165,7 +172,8 @@ Satu kejadian yang tampak seperti fraud padahal bukan: toko sedang offline, pemb
 ### Status
 
 ✅ QR bertanda tangan, kode gosok sekali pakai, kunci percobaan, klaim tertunda saat toko offline, `PIN_BEFORE_SALE`, `PIN_REUSED`.
-📐 Tabel poin, akun anggota, masa tunggu, penukaran hadiah.
+✅ Akun anggota (nomor HP hanya disimpan sebagai HMAC), buku besar poin, masa tunggu, batas klaim, penukaran, peninjauan oleh CS, pembalikan saat retur (`/api/loyalty/*`).
+📐 Kedaluwarsa poin (statusnya tersedia, aturannya belum ditetapkan), katalog dan pengiriman hadiah, notifikasi ke pembeli, aplikasinya sendiri. Nilai poin, masa tunggu, dan batas klaim masih usulan awal.
 
 ---
 
@@ -202,31 +210,39 @@ perkiraan sell-out rayon = scan pemilik di rayon ÷ tingkat scan (dikalibrasi te
 1. Pasangkan rayon yang polanya mirip selama minimal 8 minggu terakhir.
 2. Undi: satu rayon mendapat iklan, pasangannya tidak.
 3. Jalankan 4–6 minggu, lebih lama dari siklus pesan ulang DC.
-4. Dampak = (perubahan di rayon iklan) − (perubahan di rayon pembanding).
+4. Hitung dampaknya terhadap jendela sama panjang tepat sebelum kampanye:
 
 ```
-iROAS = unit tambahan × margin kotor per unit ÷ belanja iklan
+unit tambahan = (perubahan di rayon iklan) − (perubahan di rayon pembanding)
+lift          = unit tambahan ÷ (baseline rayon iklan + perubahan di rayon pembanding)
+iROAS         = unit tambahan × margin kotor per unit ÷ belanja iklan di rayon iklan
 ```
+
+Ketiga lapis keluar dalam satu laporan, `GET /api/marketing/attribution`. Rumusnya ada di [`src/domain/attribution.ts`](src/domain/attribution.ts) dan diuji dengan data yang jawabannya dihitung tangan. Angka yang datanya belum cukup dijawab `null`, bukan nol, supaya "belum terukur" tidak terbaca sebagai "iklannya gagal".
 
 Hasil lapis 3 lalu dipakai mengalibrasi lapis 1: bila eksperimen menunjukkan 1.200 unit tambahan sementara voucher hanya mencatat 300, setiap pembelian bervoucher mewakili sekitar 4 unit. Angka pengali ini dipakai untuk kampanye harian, dan diperbarui tiap kuartal.
 
-### Data yang dibutuhkan (rancangan)
+### Data yang dibutuhkan
 
 | Tabel | Isi penting |
 |---|---|
 | `ad_touchpoints` | click ID, kampanye, materi iklan, waktu, wilayah |
-| `voucher_claims` | kode voucher, click ID, nomor HP (hash), waktu, masa berlaku |
-| `scans`, `stock_ledger` (sudah ada) | serial, wilayah, waktu, DC asal |
+| `voucher_claims` | kode voucher, click ID, nomor HP (HMAC), wilayah, DC terdekat, masa berlaku, serial saat ditukar |
+| `scans`, `serials` | serial, wilayah, waktu, DC asal |
 | `ad_spend_daily`, `dc_orders_weekly` | belanja per rayon per hari, pesanan ulang DC per minggu |
+| `ad_experiment_pairs` | pasangan rayon iklan dan pembandingnya, ditetapkan **sebelum** iklan tayang |
+
+Satu voucher hanya bisa ditukar sekali, dan satu unit hanya bisa menukar satu voucher. Unit yang sudah terdaftar sebelum vouchernya terbit ditolak, karena pembelian itu bukan hasil dari iklan yang baru diklik.
 
 ### Batas dan trade-off
 
 - **Yang memindai bukan cerminan semua pembeli.** Mereka cenderung lebih melek digital dan lebih suka promo. Karena itu lapis 1 tidak pernah dipakai sendirian.
+- **Voucher menaikkan tingkat scan di rayon iklan**, sehingga lift bisa terlihat lebih besar daripada penjualan sebenarnya. Beri hadiah scan yang sama di rayon pembanding, dan cocokkan hasilnya dengan pesanan ulang DC.
 - **Voucher bisa mensubsidi orang yang memang akan membeli.** Eksperimen mengungkapnya; batasi cashback untuk pembeli pertama.
 - **Eksperimen ada harganya**: rayon pembanding sengaja tidak diberi iklan. Hasilnya juga kabur bila rayonnya sedikit atau iklannya kecil, jadi hitung dulu kenaikan terkecil yang bisa terdeteksi sebelum berbelanja.
 - **Iklan merembes** ke rayon tetangga karena orang bepergian. Beri jarak antar-rayon.
 - **Sell-in tertinggal dari sell-out** satu sampai beberapa minggu. Jangan menilai kampanye dari pesanan DC minggu yang sama.
-- **Data pribadi** (UU No. 27/2022): persetujuan eksplisit di halaman promo, nomor HP di-hash, lokasi dibulatkan ±1 km, dan scan tetap bisa dipakai tanpa izin lokasi.
+- **Data pribadi** (UU No. 27/2022): persetujuan eksplisit di halaman promo, nomor HP di-hash, lokasi scan dibulatkan ±1 km, halaman promo hanya menyimpan wilayahnya, dan scan tetap bisa dipakai tanpa izin lokasi.
 - **Geofencing promo dipertimbangkan, tetapi tidak dijadikan lapis utama.** Ia butuh izin lokasi latar belakang yang menurunkan partisipasi dan berisiko terhadap UU PDP, berada di dekat gerai tidak membuktikan pembelian, dan eksperimen per rayon sudah menjawab sebab-akibat dengan biaya lebih kecil. Geofencing tetap bisa dipakai sebagai pemicu notifikasi di aplikasi loyalti yang sudah diizinkan konsumen, bukan sebagai alat ukur atribusi.
 - **Jalan yang lebih murah tetap dicoba dulu:** minta laporan sell-out mingguan per toko ke Indomaret sebagai bagian dari negosiasi dagang. Satu berkas CSV per minggu mengalahkan model statistik apa pun.
 
@@ -244,7 +260,8 @@ Hasil lapis 3 lalu dipakai mengalibrasi lapis 1: bila eksperimen menunjukkan 1.2
 ### Status
 
 ✅ Scan pemilik sebagai bukti sell-out di kanal tanpa data, estimasi stok dan laju jual per DC, wilayah scan.
-📐 Halaman promo, voucher, impor belanja iklan, analisis eksperimen.
+✅ Pencatatan klik iklan, voucher pribadi yang ditukar di kemasan, laporan voucher, tingkat scan, perkiraan sell-out, lift, dan iROAS (`/api/marketing/*`).
+📐 Halaman promonya sendiri, impor otomatis dari Meta/TikTok dan pesanan DC (saat ini tabelnya diisi lewat SQL), pencairan cashback, rentang ketidakpastian iROAS, pertanyaan "tahu dari mana?".
 
 ---
 
