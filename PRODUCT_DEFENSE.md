@@ -157,6 +157,7 @@ Satu kejadian yang tampak seperti fraud padahal bukan: toko sedang offline, pemb
 - **Langkah tambahan menurunkan jumlah klaim.** Itu harga dari poin yang bisa dipercaya. Cek keaslian tetap satu langkah tanpa registrasi.
 - **Di Indomaret, pembuka segel belum tentu pembeli.** Orang bisa membukanya di toko tanpa membayar, tetapi itu sudah pencurian, bukan sekadar klik. Untuk hadiah bernilai besar, minta foto struk.
 - **Anomali menahan poin, tidak menghanguskannya.** Pembeli asli yang QR-nya dikloning orang lain ikut tertahan sampai CS memutuskan. Itu pilihan sadar: poin yang telanjur ditukar sulit ditarik kembali, sedangkan poin yang tertahan bisa dilepas kapan saja. Beban kerja CS-nya harus dipantau.
+- **Nomor HP belum diverifikasi.** Prototipe hanya memeriksa format nomornya, jadi batas 5 klaim per akun bisa diakali dengan nomor karangan. Satu unit tetap hanya menghasilkan poin satu kali. Verifikasi OTP wajib ada sebelum poin bisa ditukar hadiah sungguhan; cukup diminta saat menukar, supaya klaimnya tetap ringan.
 - **Masa tunggu 7 hari mengecewakan pembeli jujur.** Tampilkan poinnya segera sebagai "tertunda" beserta tanggal aktifnya.
 
 ### Metrik
