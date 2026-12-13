@@ -21,6 +21,8 @@ npm run demo    # menjalankan ketiga alur inti dan mencetak hasilnya
 npm run dev     # API di http://localhost:3000, sudah berisi data contoh
 ```
 
+Dengan DATABASE_URL, jalankan demo di database kosong yang terpisah, karena demo mengisi data master dan tidak bisa diulang di database yang sudah berisi data.
+
 Dengan Docker, data tersimpan permanen:
 
 ```bash
