@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Db } from '../db/pool.js';
 import { AppError, RetryableError } from '../lib/errors.js';
 import * as center from '../services/command-center.js';
+import * as loyalty from '../services/loyalty.js';
 import * as orders from '../services/orders.js';
 import * as pos from '../services/pos.js';
 import * as serials from '../services/serials.js';
@@ -11,6 +12,15 @@ import { verifyScan } from '../services/verification.js';
 const text = z.string().trim().min(1).max(100);
 const date = z.iso.date();
 const rupiah = z.number().int().nonnegative();
+const phone = z.string().trim().regex(/^(\+?62|0)8[\d\s-]{7,14}$/, 'Nomor HP Indonesia, contoh 081234567890');
+const pin = z.string().regex(/^\d{6}$/, 'PIN terdiri dari 6 angka');
+const verify = z.object({
+  qr: text,
+  pin: pin.optional(),
+  deviceId: text,
+  lat: z.number().min(-90).max(90).optional(),
+  lng: z.number().min(-180).max(180).optional(),
+});
 
 const schemas = {
   batch: z.object({
@@ -26,13 +36,10 @@ const schemas = {
     cartonSsccs: z.array(text).max(1000).optional(),
   }),
   quarantine: z.object({ serials: z.array(text).min(1).max(1000), quarantined: z.boolean(), reason: text }),
-  verify: z.object({
-    qr: text,
-    pin: z.string().regex(/^\d{6}$/, 'PIN terdiri dari 6 angka').optional(),
-    deviceId: text,
-    lat: z.number().min(-90).max(90).optional(),
-    lng: z.number().min(-180).max(180).optional(),
-  }),
+  verify,
+  claim: verify.extend({ pin, phone }),
+  redeem: z.object({ accountId: z.uuid(), points: z.number().int().min(1).max(10_000_000), reward: text }),
+  claimReview: z.object({ decision: z.enum(['approve', 'reject']), note: text }),
   order: z.object({
     channel: z.enum(['D2C', 'MARKETPLACE']),
     customerRef: text,
@@ -56,6 +63,20 @@ const schemas = {
 };
 
 const id = (req: Request) => z.uuid().parse(req.params.id);
+
+function idempotencyKey(req: Request): string {
+  const key = req.header('Idempotency-Key');
+  if (!key || key.length > 200) {
+    throw new AppError(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Header Idempotency-Key wajib diisi');
+  }
+  return key;
+}
+
+/** Jawaban pertama = 201; kiriman ulang dengan kunci sama = 200 berisi jawaban yang sama. */
+function sendIdempotent(res: Response, { replayed, response }: { replayed: boolean; response: unknown }) {
+  if (replayed) res.setHeader('Idempotency-Replayed', 'true');
+  res.status(replayed ? 200 : 201).json(response);
+}
 
 export function createApp(db: Db) {
   const app = express();
@@ -100,13 +121,7 @@ export function createApp(db: Db) {
     res.json(await orders.getAvailability(db, req.params.sku));
   });
   app.post('/api/orders', async (req, res) => {
-    const key = req.header('Idempotency-Key');
-    if (!key || key.length > 200) {
-      throw new AppError(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Header Idempotency-Key wajib diisi');
-    }
-    const { replayed, response } = await orders.createOrder(db, key, schemas.order.parse(req.body));
-    if (replayed) res.setHeader('Idempotency-Replayed', 'true');
-    res.status(replayed ? 200 : 201).json(response);
+    sendIdempotent(res, await orders.createOrder(db, idempotencyKey(req), schemas.order.parse(req.body)));
   });
   app.get('/api/orders/:id', async (req, res) => {
     res.json(await orders.getOrder(db, id(req)));
@@ -139,6 +154,24 @@ export function createApp(db: Db) {
   });
   app.get('/api/pos/:store/snapshot', async (req, res) => {
     res.json(await pos.offlineSnapshot(db, req.params.store));
+  });
+
+  // ------------------------------------------------------ Kasus 2: poin loyalti --
+  app.post('/api/loyalty/claim', async (req, res) => {
+    res.json(await loyalty.claimPoints(db, schemas.claim.parse(req.body)));
+  });
+  app.post('/api/loyalty/redeem', async (req, res) => {
+    sendIdempotent(res, await loyalty.redeemPoints(db, idempotencyKey(req), schemas.redeem.parse(req.body)));
+  });
+  app.get('/api/loyalty/accounts/:id', async (req, res) => {
+    res.json(await loyalty.getAccount(db, id(req)));
+  });
+  app.post('/api/loyalty/activate-pending', async (_req, res) => {
+    res.json(await loyalty.activatePending(db));
+  });
+  app.post('/api/loyalty/claims/:id/review', async (req, res) => {
+    const body = schemas.claimReview.parse(req.body);
+    res.json(await loyalty.reviewClaim(db, z.coerce.number().int().positive().parse(req.params.id), body.decision, body.note));
   });
 
   // ------------------------------------------------------ Pilar D: command center --

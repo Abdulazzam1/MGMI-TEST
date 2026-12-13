@@ -154,6 +154,14 @@ CREATE INDEX shipment_cartons_carton_idx ON shipment_cartons (carton_id);
 
 -- ------------------------------------------------ Scan konsumen & anti-fraud --
 
+-- Anggota program poin. Nomor HP hanya disimpan sebagai HMAC: cukup untuk mengenali
+-- orang yang sama, tidak bisa dibaca balik walau isi database bocor.
+CREATE TABLE loyalty_accounts (
+  id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  phone_hash text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE scans (
   id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   serial_id   bigint REFERENCES serials (id),   -- NULL = kode palsu
@@ -163,6 +171,9 @@ CREATE TABLE scans (
   lng         double precision,   -- tidak cukup untuk melacak alamat rumah
   region_code text REFERENCES regions (code),
   pin_result  text NOT NULL CHECK (pin_result IN ('none', 'ok', 'wrong', 'locked')),
+  -- Terisi bila scan ini sekaligus klaim poin. Saat toko offline, dari sinilah
+  -- diketahui siapa yang mengklaim SETELAH jam jual.
+  account_id  uuid REFERENCES loyalty_accounts (id),
   verdict     text NOT NULL,
   signals     text[] NOT NULL DEFAULT '{}',
   scanned_at  timestamptz NOT NULL DEFAULT now()
@@ -183,6 +194,31 @@ CREATE TABLE anomalies (
 );
 -- Satu serial + satu jenis anomali = satu tiket terbuka, bukan ratusan alert.
 CREATE UNIQUE INDEX anomalies_one_open ON anomalies (serial_id, type) WHERE status = 'open';
+
+-- ------------------------------------------------------ Poin loyalti (Kasus 2) --
+
+CREATE TABLE point_ledger (
+  id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  account_id      uuid NOT NULL REFERENCES loyalty_accounts (id),
+  serial_id       bigint REFERENCES serials (id),      -- NULL untuk penukaran
+  points          int NOT NULL CHECK (points <> 0),    -- positif = dapat, negatif = tukar
+  status          text NOT NULL CHECK (status IN ('pending', 'active', 'rejected', 'expired')),
+  -- 'sale' = penjualannya tercatat (POS/order). 'waiting_period' = kanal tanpa data.
+  proof           text CHECK (proof IN ('sale', 'waiting_period')),
+  available_at    timestamptz NOT NULL,                -- paling cepat boleh aktif
+  rejected_reason text CHECK (rejected_reason IN ('CLAIM_BEFORE_SALE', 'FRAUD', 'RETURNED')),
+  note            text NOT NULL DEFAULT '',
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  CHECK ((points > 0) = (serial_id IS NOT NULL)),
+  CHECK ((points > 0) = (proof IS NOT NULL)),
+  CHECK (points > 0 OR status = 'active'),
+  CHECK ((status = 'rejected') = (rejected_reason IS NOT NULL))
+);
+-- Satu unit hanya bisa menghasilkan poin satu kali, apa pun yang terjadi di kode aplikasi.
+CREATE UNIQUE INDEX point_one_earn_per_serial ON point_ledger (serial_id)
+  WHERE points > 0 AND status <> 'rejected';
+CREATE INDEX point_ledger_account_idx ON point_ledger (account_id, id);
+CREATE INDEX point_ledger_pending_idx ON point_ledger (available_at) WHERE status = 'pending';
 
 -- ------------------------------------------------------- Stok & order (Pilar B) --
 

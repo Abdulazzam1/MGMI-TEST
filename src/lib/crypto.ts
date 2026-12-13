@@ -24,6 +24,13 @@ export function parseQr(payload: string): string | null {
   return safeEqual(payload, qrPayload(code)) ? code : null;
 }
 
+/**
+ * Nomor HP sebagai HMAC, bukan hash biasa: ruang nomor HP kecil sehingga SHA-256
+ * polos bisa dibalik dengan mencoba semuanya. "0812…", "+62812…", "62812…" = sama.
+ */
+export const phoneHash = (phone: string) =>
+  hmac('phone', phone.replace(/\D/g, '').replace(/^0/, '62')).toString('hex');
+
 export function safeEqual(a: string, b: string): boolean {
   const left = Buffer.from(a);
   const right = Buffer.from(b);

@@ -4,6 +4,7 @@ import { withTransaction } from '../db/pool.js';
 import { assertOrderTransition } from '../domain/order-state.js';
 import { AppError, notFound } from '../lib/errors.js';
 import { runIdempotent } from '../lib/idempotency.js';
+import { settleClaims } from './loyalty.js';
 import { openCase, reserve, transitionOrder, type OrderRow } from './reservations.js';
 import { transitionSerials, type SerialRow } from './serials.js';
 import { lockStock, onlineAtp } from './stock.js';
@@ -203,6 +204,8 @@ export async function fulfillOrder(db: Db, id: string) {
       // terpisah supaya riwayat D2C berbentuk sama dengan kanal lain.
       await transitionSerials(tx, serials.filter((s) => s.status === 'in_warehouse'), 'distributed', ref);
       await transitionSerials(tx, serials, 'sold', { ...ref, soldChannel: pick.channel });
+      // Kode gosok yang dipakai selagi unit masih di rak tidak boleh menduduki hak pembelinya.
+      for (const serial of serials) await settleClaims(tx, serial, null);
       await stock.move(pick.productId, pick.locationId, {
         onHand: -pick.qty,
         reserved: -pick.qty,

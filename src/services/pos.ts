@@ -2,6 +2,7 @@ import type { Db, Tx } from '../db/pool.js';
 import { withTransaction } from '../db/pool.js';
 import { parseQr, payloadHash } from '../lib/crypto.js';
 import { AppError, notFound, RetryableError } from '../lib/errors.js';
+import { settleClaims } from './loyalty.js';
 import { displaceReservations, openCase, type CaseInput, type Displacement } from './reservations.js';
 import { lockSerials, transitionSerials, type SerialRow } from './serials.js';
 import { lockStock } from './stock.js';
@@ -180,7 +181,7 @@ async function applyTransaction(tx: Tx, store: Store, deviceId: string, txn: Pos
     }
     if (serial.status === 'in_warehouse') await transitionSerials(tx, [serial], 'distributed', { ...ref, locationId: store.id });
     await transitionSerials(tx, [serial], 'sold', { ...ref, locationId: store.id, soldChannel: 'POS' });
-    await settlePendingOwnerScan(tx, serial, soldAt);
+    await settleClaims(tx, serial, await settlePendingOwnerScan(tx, serial, soldAt));
     return 'sold';
   }
 }

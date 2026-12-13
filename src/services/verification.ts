@@ -1,7 +1,10 @@
 import { config } from '../config.js';
 import type { Db, Tx } from '../db/pool.js';
 import { withTransaction } from '../db/pool.js';
-import { CLONE_SIGNALS, evaluateScan, type PinResult, type ScanFact, type Signal } from '../domain/anomaly-rules.js';
+import {
+  CLONE_SIGNALS, evaluateScan, type PinResult, type ScanFact, type Signal, type SignalType,
+} from '../domain/anomaly-rules.js';
+import type { SerialStatus } from '../domain/serial-state.js';
 import { parseQr, safeEqual, scratchPin } from '../lib/crypto.js';
 import { RetryableError } from '../lib/errors.js';
 import { nearestRegion, type Point, type Region } from '../lib/geo.js';
@@ -39,96 +42,132 @@ const MESSAGES: Record<Ownership, string> = {
   unavailable: 'Kami belum bisa memastikan produk ini. Jangan dikonsumsi dulu dan hubungi layanan konsumen.',
 };
 
-export async function verifyScan(db: Db, input: VerifyInput, now = new Date()) {
+export interface VerifyReply {
+  verdict: Verdict;
+  ownership: Ownership;
+  message: string;
+  serial?: { code: string; status: SerialStatus };
+  signals?: SignalType[];
+}
+
+/** Fakta di balik jawaban, untuk modul yang memberi hadiah atas kepemilikan. */
+export interface OwnerProof {
+  scanId: number;
+  serial: SerialRow;
+  /** false = kanal tanpa data penjualan, jadi belum ada bukti jual yang sebenarnya. */
+  selloutVisible: boolean;
+}
+
+export const verifyScan = (db: Db, input: VerifyInput, now = new Date()): Promise<VerifyReply> =>
+  withTransaction(db, async (tx) => (await inspectScan(tx, input, now)).reply);
+
+/**
+ * Inti verifikasi. `proof` hanya terisi bila pemindai terbukti memegang isi kemasannya:
+ * PIN benar, unitnya tidak bermasalah, dan belum dimiliki perangkat lain.
+ *
+ * Pemanggil TIDAK boleh melempar error setelah PIN salah: rollback akan ikut menghapus
+ * catatan percobaannya, dan batas tebakan PIN tidak pernah tercapai.
+ */
+export async function inspectScan(
+  tx: Tx,
+  input: VerifyInput,
+  now: Date,
+): Promise<{ reply: VerifyReply; proof: OwnerProof | null }> {
   const point = toPoint(input);
-  const region = point ? await findRegion(db, point) : null;
+  const region = point ? await findRegion(tx, point) : null;
 
   const code = parseQr(input.qr);
-  if (!code || (await db.query('SELECT 1 FROM serials WHERE code = $1', [code])).rowCount === 0) {
-    await db.query(
+  if (!code || (await tx.query('SELECT 1 FROM serials WHERE code = $1', [code])).rowCount === 0) {
+    await tx.query(
       `INSERT INTO scans (raw_code, device_id, lat, lng, region_code, pin_result, verdict, scanned_at)
        VALUES ($1, $2, $3, $4, $5, 'none', 'COUNTERFEIT', $6)`,
       [input.qr, input.deviceId, point?.lat ?? null, point?.lng ?? null, region?.code ?? null, now],
     );
     return {
-      verdict: 'COUNTERFEIT' as Verdict,
-      ownership: 'unavailable' as Ownership,
-      message: 'Kode ini tidak pernah kami terbitkan. Produk kemungkinan besar palsu.',
+      reply: {
+        verdict: 'COUNTERFEIT',
+        ownership: 'unavailable',
+        message: 'Kode ini tidak pernah kami terbitkan. Produk kemungkinan besar palsu.',
+      },
+      proof: null,
     };
   }
 
-  return withTransaction(db, async (tx) => {
-    // Penjualan di kanal tanpa data (Indomaret, distributor) baru terlihat dari scan
-    // pemilik, dan saat itu juga stok di titik tersebut berkurang. Stok dikunci lebih
-    // dulu daripada serial, sama seperti semua alur lain.
-    const { rows: inferable } = await tx.query(
-      `SELECT s.product_id, s.current_location_id FROM serials s JOIN locations l ON l.id = s.current_location_id
-       WHERE s.code = $1 AND s.status = 'distributed' AND NOT l.sellout_visible AND $2`,
-      [code, input.pin !== undefined],
-    );
-    const stock = inferable[0] ? await lockStock(tx, [inferable[0].product_id], [inferable[0].current_location_id]) : null;
+  // Penjualan di kanal tanpa data (Indomaret, distributor) baru terlihat dari scan
+  // pemilik, dan saat itu juga stok di titik tersebut berkurang. Stok dikunci lebih
+  // dulu daripada serial, sama seperti semua alur lain.
+  const { rows: inferable } = await tx.query(
+    `SELECT s.product_id, s.current_location_id FROM serials s JOIN locations l ON l.id = s.current_location_id
+     WHERE s.code = $1 AND s.status = 'distributed' AND NOT l.sellout_visible AND $2`,
+    [code, input.pin !== undefined],
+  );
+  const stock = inferable[0] ? await lockStock(tx, [inferable[0].product_id], [inferable[0].current_location_id]) : null;
 
-    const serial = (await lockSerials(tx, [code])).get(code)!;
-    const { rows } = await tx.query('SELECT id, type, sellout_visible FROM locations WHERE id = $1', [serial.locationId]);
-    const holder = rows[0] as { id: number; type: string; sellout_visible: boolean } | undefined;
+  const serial = (await lockSerials(tx, [code])).get(code)!;
+  const { rows } = await tx.query('SELECT id, type, sellout_visible FROM locations WHERE id = $1', [serial.locationId]);
+  const holder = rows[0] as { id: number; type: string; sellout_visible: boolean } | undefined;
 
-    const pin = await checkPin(tx, serial, input, now);
-    const signals = evaluateScan({
-      scan: { deviceId: input.deviceId, at: now, point },
-      history: await recentScans(tx, serial.id, now),
-      status: serial.status,
-      quarantined: serial.quarantined,
-      selloutVisible: holder?.sellout_visible ?? true,
-      verifiedDeviceId: serial.verifiedDeviceId,
-      pin,
-      insideTerritory: await isInsideTerritory(tx, holder, region),
-    });
-
-    const blocked = signals.some((signal) => signal.type === 'NOT_RELEASED' || signal.type === 'QUARANTINED_UNIT');
-    const cloneSuspected =
-      signals.some((signal) => CLONE_SIGNALS.includes(signal.type)) || (await hasOpenCloneAnomaly(tx, serial.id));
-
-    // QR bisa difoto, isi segel tidak. Maka PIN yang benar mengalahkan kecurigaan QR
-    // kloning: pembeli asli tidak boleh dihukum karena ada orang lain menyalin QR-nya.
-    const hasPackage = pin === 'ok' && !blocked;
-    const refId = `${serial.code}@${now.toISOString()}`;
-    if (hasPackage && serial.status === 'distributed' && holder && !holder.sellout_visible) {
-      if (!stock?.has(serial.productId, holder.id)) throw new RetryableError('serial berpindah lokasi');
-      const ref = { refType: 'owner_scan', refId, occurredAt: now };
-      await stock.move(serial.productId, holder.id, { onHand: -1, reason: 'INFERRED_SALE', ...ref });
-      await transitionSerials(tx, [serial], 'sold', { ...ref, soldChannel: holder.type });
-    }
-    if (hasPackage && serial.status === 'sold') {
-      await transitionSerials(tx, [serial], 'verified', {
-        refType: 'owner_scan', refId, occurredAt: now, verifiedDeviceId: input.deviceId,
-      });
-      serial.verifiedDeviceId = input.deviceId;
-    }
-
-    const suspicious = blocked || signals.some((signal) => signal.type === 'PIN_REUSED') || (cloneSuspected && pin !== 'ok');
-    const verdict: Verdict = suspicious ? 'SUSPICIOUS' : 'AUTHENTIC';
-    const ownership = blocked ? 'unavailable' : ownershipOf(serial, pin, input.deviceId, holder?.sellout_visible ?? true);
-
-    await tx.query(
-      `INSERT INTO scans (serial_id, raw_code, device_id, lat, lng, region_code, pin_result, verdict, signals, scanned_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [serial.id, code, input.deviceId, point?.lat ?? null, point?.lng ?? null, region?.code ?? null, pin, verdict,
-        signals.map((signal) => signal.type), now],
-    );
-    for (const signal of signals) await recordAnomaly(tx, serial, signal, region, now);
-
-    return {
-      verdict,
-      ownership,
-      message: suspicious && ownership !== 'unavailable'
-        ? 'Kode ini dipindai dengan pola tidak wajar dan mungkin disalin. Periksa segel kemasan dan hubungi kami bila ragu.'
-        : MESSAGES[ownership],
-      serial: { code: serial.code, status: serial.status },
-      // Pelanggaran wilayah adalah urusan kami dengan distributor. Produknya asli,
-      // jadi konsumen tidak perlu dibuat khawatir.
-      signals: signals.filter((signal) => signal.type !== 'OUT_OF_TERRITORY').map((signal) => signal.type),
-    };
+  const pin = await checkPin(tx, serial, input, now);
+  const signals = evaluateScan({
+    scan: { deviceId: input.deviceId, at: now, point },
+    history: await recentScans(tx, serial.id, now),
+    status: serial.status,
+    quarantined: serial.quarantined,
+    selloutVisible: holder?.sellout_visible ?? true,
+    verifiedDeviceId: serial.verifiedDeviceId,
+    pin,
+    insideTerritory: await isInsideTerritory(tx, holder, region),
   });
+
+  const blocked = signals.some((signal) => signal.type === 'NOT_RELEASED' || signal.type === 'QUARANTINED_UNIT');
+  const cloneSuspected =
+    signals.some((signal) => CLONE_SIGNALS.includes(signal.type)) || (await hasOpenCloneAnomaly(tx, serial.id));
+
+  // QR bisa difoto, isi segel tidak. Maka PIN yang benar mengalahkan kecurigaan QR
+  // kloning: pembeli asli tidak boleh dihukum karena ada orang lain menyalin QR-nya.
+  const hasPackage = pin === 'ok' && !blocked;
+  const refId = `${serial.code}@${now.toISOString()}`;
+  if (hasPackage && serial.status === 'distributed' && holder && !holder.sellout_visible) {
+    if (!stock?.has(serial.productId, holder.id)) throw new RetryableError('serial berpindah lokasi');
+    const ref = { refType: 'owner_scan', refId, occurredAt: now };
+    await stock.move(serial.productId, holder.id, { onHand: -1, reason: 'INFERRED_SALE', ...ref });
+    await transitionSerials(tx, [serial], 'sold', { ...ref, soldChannel: holder.type });
+  }
+  if (hasPackage && serial.status === 'sold') {
+    await transitionSerials(tx, [serial], 'verified', {
+      refType: 'owner_scan', refId, occurredAt: now, verifiedDeviceId: input.deviceId,
+    });
+    serial.verifiedDeviceId = input.deviceId;
+  }
+
+  const suspicious = blocked || signals.some((signal) => signal.type === 'PIN_REUSED') || (cloneSuspected && pin !== 'ok');
+  const verdict: Verdict = suspicious ? 'SUSPICIOUS' : 'AUTHENTIC';
+  const ownership = blocked ? 'unavailable' : ownershipOf(serial, pin, input.deviceId, holder?.sellout_visible ?? true);
+
+  const inserted = await tx.query(
+    `INSERT INTO scans (serial_id, raw_code, device_id, lat, lng, region_code, pin_result, verdict, signals, scanned_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+    [serial.id, code, input.deviceId, point?.lat ?? null, point?.lng ?? null, region?.code ?? null, pin, verdict,
+      signals.map((signal) => signal.type), now],
+  );
+  for (const signal of signals) await recordAnomaly(tx, serial, signal, region, now);
+
+  const reply: VerifyReply = {
+    verdict,
+    ownership,
+    message: suspicious && ownership !== 'unavailable'
+      ? 'Kode ini dipindai dengan pola tidak wajar dan mungkin disalin. Periksa segel kemasan dan hubungi kami bila ragu.'
+      : MESSAGES[ownership],
+    serial: { code: serial.code, status: serial.status },
+    // Pelanggaran wilayah adalah urusan kami dengan distributor. Produknya asli,
+    // jadi konsumen tidak perlu dibuat khawatir.
+    signals: signals.filter((signal) => signal.type !== 'OUT_OF_TERRITORY').map((signal) => signal.type),
+  };
+  const isOwner = hasPackage && (ownership === 'verified' || ownership === 'sale_pending');
+  return {
+    reply,
+    proof: isOwner ? { scanId: inserted.rows[0].id, serial, selloutVisible: holder?.sellout_visible ?? true } : null,
+  };
 }
 
 function ownershipOf(serial: SerialRow, pin: PinResult, deviceId: string, selloutVisible: boolean): Ownership {
@@ -139,13 +178,18 @@ function ownershipOf(serial: SerialRow, pin: PinResult, deviceId: string, sellou
   return 'pin_required';
 }
 
+export interface OwnerScan {
+  deviceId: string;
+  scannedAt: Date;
+}
+
 /**
  * Dipanggil saat penjualan toko baru tiba dari antrean offline. Konsumen bisa saja
  * sudah menggosok PIN di rumah sebelum toko kembali online; itu bukan fraud, jadi
  * klaimnya diselesaikan di sini. PIN yang dipakai SEBELUM jam penjualan diabaikan
  * sebagai klaim dan anomalinya dibiarkan terbuka.
  */
-export async function settlePendingOwnerScan(tx: Tx, serial: SerialRow, soldAt: Date): Promise<void> {
+export async function settlePendingOwnerScan(tx: Tx, serial: SerialRow, soldAt: Date): Promise<OwnerScan | null> {
   const { rows } = await tx.query(
     `SELECT device_id, scanned_at FROM scans WHERE serial_id = $1 AND pin_result = 'ok' ORDER BY scanned_at`,
     [serial.id],
@@ -153,7 +197,7 @@ export async function settlePendingOwnerScan(tx: Tx, serial: SerialRow, soldAt: 
   const claims = rows as { device_id: string; scanned_at: Date }[];
   const earliest = soldAt.getTime() - config.clockSkewMinutes * 60_000;
   const owner = claims.find((claim) => claim.scanned_at.getTime() >= earliest);
-  if (!owner) return;
+  if (!owner) return null;
   await transitionSerials(tx, [serial], 'verified', {
     refType: 'owner_scan',
     refId: `${serial.code}@${owner.scanned_at.toISOString()}`,
@@ -166,6 +210,7 @@ export async function settlePendingOwnerScan(tx: Tx, serial: SerialRow, soldAt: 
       [serial.id],
     );
   }
+  return { deviceId: owner.device_id, scannedAt: owner.scanned_at };
 }
 
 // ------------------------------------------------------------------------- Pembantu --
@@ -175,8 +220,8 @@ const round2 = (value: number) => Math.round(value * 100) / 100;
 const toPoint = (input: VerifyInput): Point | null =>
   input.lat === undefined || input.lng === undefined ? null : { lat: round2(input.lat), lng: round2(input.lng) };
 
-async function findRegion(db: Db, point: Point): Promise<Region | null> {
-  const { rows } = await db.query('SELECT code, name, lat, lng FROM regions');
+async function findRegion(tx: Tx, point: Point): Promise<Region | null> {
+  const { rows } = await tx.query('SELECT code, name, lat, lng FROM regions');
   return nearestRegion(point, rows as Region[]);
 }
 

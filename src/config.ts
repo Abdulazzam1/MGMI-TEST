@@ -39,6 +39,16 @@ export const config = {
      */
     maxPinFailuresPerSerial: num('FRAUD_MAX_PIN_FAILURES_PER_SERIAL', 20),
   },
+
+  /** Semua angka di sini usulan awal yang harus disetel dengan data nyata. */
+  loyalty: {
+    /** 1 poin untuk setiap sekian rupiah harga produk. */
+    rupiahPerPoint: num('LOYALTY_RUPIAH_PER_POINT', 1000),
+    /** Masa tunggu di kanal tanpa data penjualan: waktu bagi klaim ganda untuk muncul. */
+    waitingDays: num('LOYALTY_WAITING_DAYS', 7),
+    /** Klaim per akun per 30 hari di kanal tanpa data; membatasi hasil memulung kemasan. */
+    maxUnprovenClaimsPerMonth: num('LOYALTY_MAX_UNPROVEN_CLAIMS_PER_MONTH', 5),
+  },
 };
 
 if (process.env.NODE_ENV === 'production' && config.hologramSecret === DEV_SECRET) {

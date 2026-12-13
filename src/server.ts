@@ -3,6 +3,7 @@ import { startEmbeddedPostgres } from './db/embedded.js';
 import { createPool, ensureSchema } from './db/pool.js';
 import { createApp } from './http/app.js';
 import { seedDemoData } from './seed.js';
+import { activatePending } from './services/loyalty.js';
 import { expireHolds, retryPaidOrders } from './services/orders.js';
 
 const embedded = config.databaseUrl ? null : await startEmbeddedPostgres();
@@ -25,8 +26,9 @@ const sweeper = setInterval(async () => {
   try {
     await expireHolds(db);
     await retryPaidOrders(db);
+    await activatePending(db);
   } catch (error) {
-    console.error('Penyapu order gagal:', error);
+    console.error('Penyapu berkala gagal:', error);
   } finally {
     sweeping = false;
   }
