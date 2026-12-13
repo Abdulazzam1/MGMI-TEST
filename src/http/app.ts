@@ -4,6 +4,7 @@ import type { Db } from '../db/pool.js';
 import { AppError, RetryableError } from '../lib/errors.js';
 import * as center from '../services/command-center.js';
 import * as loyalty from '../services/loyalty.js';
+import * as marketing from '../services/marketing.js';
 import * as orders from '../services/orders.js';
 import * as pos from '../services/pos.js';
 import * as serials from '../services/serials.js';
@@ -39,6 +40,20 @@ const schemas = {
   verify,
   claim: verify.extend({ pin, phone }),
   redeem: z.object({ accountId: z.uuid(), points: z.number().int().min(1).max(10_000_000), reward: text }),
+  touchpoint: z.object({
+    clickId: text, campaign: text, creative: text, region: text.optional(),
+    clickedAt: z.iso.datetime({ offset: true }).optional(),
+  }),
+  voucher: z.object({
+    clickId: text,
+    phone,
+    consent: z.literal(true, 'Persetujuan pemakaian data wajib diberikan'),
+    lat: z.number().min(-90).max(90).optional(),
+    lng: z.number().min(-180).max(180).optional(),
+  }),
+  voucherRedeem: verify.extend({ pin, voucher: text }),
+  attribution: z.object({ campaign: text, from: date, to: date })
+    .refine((query) => query.from <= query.to, { path: ['to'], message: 'to tidak boleh sebelum from' }),
   claimReview: z.object({ decision: z.enum(['approve', 'reject']), note: text }),
   order: z.object({
     channel: z.enum(['D2C', 'MARKETPLACE']),
@@ -172,6 +187,22 @@ export function createApp(db: Db) {
   app.post('/api/loyalty/claims/:id/review', async (req, res) => {
     const body = schemas.claimReview.parse(req.body);
     res.json(await loyalty.reviewClaim(db, z.coerce.number().int().positive().parse(req.params.id), body.decision, body.note));
+  });
+
+  // ---------------------------------------------------- Kasus 3: atribusi iklan --
+  app.post('/api/marketing/touchpoints', async (req, res) => {
+    const result = await marketing.recordTouchpoint(db, schemas.touchpoint.parse(req.body));
+    res.status(result.recorded ? 201 : 200).json(result);
+  });
+  app.post('/api/marketing/vouchers', async (req, res) => {
+    res.json(await marketing.issueVoucher(db, schemas.voucher.parse(req.body)));
+  });
+  app.post('/api/marketing/vouchers/redeem', async (req, res) => {
+    res.json(await marketing.redeemVoucher(db, schemas.voucherRedeem.parse(req.body)));
+  });
+  app.get('/api/marketing/attribution', async (req, res) => {
+    const { campaign, from, to } = schemas.attribution.parse(req.query);
+    res.json(await marketing.attributionReport(db, campaign, from, to));
   });
 
   // ------------------------------------------------------ Pilar D: command center --

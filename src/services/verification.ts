@@ -217,10 +217,11 @@ export async function settlePendingOwnerScan(tx: Tx, serial: SerialRow, soldAt: 
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
-const toPoint = (input: VerifyInput): Point | null =>
+/** Dibulatkan ~1 km SEBELUM dipakai untuk apa pun. */
+export const toPoint = (input: { lat?: number; lng?: number }): Point | null =>
   input.lat === undefined || input.lng === undefined ? null : { lat: round2(input.lat), lng: round2(input.lng) };
 
-async function findRegion(tx: Tx, point: Point): Promise<Region | null> {
+export async function findRegion(tx: Tx, point: Point): Promise<Region | null> {
   const { rows } = await tx.query('SELECT code, name, lat, lng FROM regions');
   return nearestRegion(point, rows as Region[]);
 }

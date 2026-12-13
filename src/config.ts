@@ -49,6 +49,9 @@ export const config = {
     /** Klaim per akun per 30 hari di kanal tanpa data; membatasi hasil memulung kemasan. */
     maxUnprovenClaimsPerMonth: num('LOYALTY_MAX_UNPROVEN_CLAIMS_PER_MONTH', 5),
   },
+
+  /** Masa berlaku voucher iklan: cukup untuk satu kunjungan belanja berikutnya. */
+  voucherDays: num('MARKETING_VOUCHER_DAYS', 14),
 };
 
 if (process.env.NODE_ENV === 'production' && config.hologramSecret === DEV_SECRET) {

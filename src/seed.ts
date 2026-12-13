@@ -9,9 +9,10 @@ const REGIONS: [code: string, name: string, lat: number, lng: number][] = [
   ['BPN', 'Balikpapan', -1.24, 116.86],
 ];
 
+// Harga dan margin hanya contoh, bukan data mGanik.
 const PRODUCTS = [
-  { sku: 'FN-OAT-500', barcode: '8990000000017', name: 'Functional Oat Drink 500 g', price: 285_000 },
-  { sku: 'FN-PRO-300', barcode: '8990000000024', name: 'Plant Protein Blend 300 g', price: 349_000 },
+  { sku: 'FN-OAT-500', barcode: '8990000000017', name: 'Functional Oat Drink 500 g', price: 285_000, margin: 90_000 },
+  { sku: 'FN-PRO-300', barcode: '8990000000024', name: 'Plant Protein Blend 300 g', price: 349_000, margin: 110_000 },
 ];
 
 interface LocationSeed {
@@ -30,7 +31,9 @@ const LOCATIONS: LocationSeed[] = [
 export async function seedMasterData(db: Db): Promise<void> {
   for (const region of REGIONS) await db.query('INSERT INTO regions (code, name, lat, lng) VALUES ($1, $2, $3, $4)', region);
   for (const p of PRODUCTS) {
-    await db.query('INSERT INTO products (sku, barcode, name, price_idr) VALUES ($1, $2, $3, $4)', [p.sku, p.barcode, p.name, p.price]);
+    await db.query('INSERT INTO products (sku, barcode, name, price_idr, gross_margin_idr) VALUES ($1, $2, $3, $4, $5)', [
+      p.sku, p.barcode, p.name, p.price, p.margin,
+    ]);
   }
   for (const l of LOCATIONS) {
     const { rows } = await db.query(

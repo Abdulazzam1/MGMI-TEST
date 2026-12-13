@@ -29,7 +29,9 @@ CREATE TABLE products (
   sku       text NOT NULL UNIQUE,
   barcode   text NOT NULL UNIQUE,
   name      text NOT NULL,
-  price_idr bigint NOT NULL CHECK (price_idr > 0)
+  price_idr bigint NOT NULL CHECK (price_idr > 0),
+  -- Margin kotor per unit, untuk menilai apakah iklan menghasilkan (iROAS).
+  gross_margin_idr bigint NOT NULL CHECK (gross_margin_idr > 0)
 );
 
 CREATE TABLE locations (
@@ -335,6 +337,63 @@ CREATE TABLE payments (
 );
 CREATE UNIQUE INDEX payments_one_per_order ON payments (order_id) WHERE status = 'captured';
 CREATE UNIQUE INDEX payments_one_per_pos   ON payments (client_txn_id);
+
+-- ---------------------------------------------------- Atribusi iklan (Kasus 3) --
+
+-- Lapis 1: jejak pasti untuk sebagian pembeli, dari klik iklan sampai unit yang dibuka.
+CREATE TABLE ad_touchpoints (
+  click_id    text PRIMARY KEY,
+  campaign    text NOT NULL,
+  creative    text NOT NULL,
+  region_code text REFERENCES regions (code),
+  clicked_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ad_touchpoints_campaign_idx ON ad_touchpoints (campaign);
+
+CREATE TABLE voucher_claims (
+  code                text PRIMARY KEY,
+  click_id            text NOT NULL REFERENCES ad_touchpoints (click_id),
+  phone_hash          text NOT NULL,
+  -- Hanya wilayahnya yang disimpan; koordinat pengunjung halaman promo tidak pernah dicatat.
+  region_code         text REFERENCES regions (code),
+  nearest_location_id bigint REFERENCES locations (id),
+  issued_at           timestamptz NOT NULL DEFAULT now(),
+  expires_at          timestamptz NOT NULL,
+  redeemed_at         timestamptz,
+  serial_id           bigint UNIQUE REFERENCES serials (id),   -- satu unit hanya untuk satu voucher
+  scan_id             bigint REFERENCES scans (id),
+  UNIQUE (click_id, phone_hash),
+  CHECK (expires_at > issued_at),
+  CHECK (num_nonnulls(redeemed_at, serial_id, scan_id) IN (0, 3))
+);
+CREATE INDEX voucher_claims_redeemed_idx ON voucher_claims (redeemed_at) WHERE redeemed_at IS NOT NULL;
+
+-- Lapis 2: sell-in resmi, pembanding untuk menghitung tingkat scan.
+CREATE TABLE dc_orders_weekly (
+  location_id bigint NOT NULL REFERENCES locations (id),
+  week_start  date NOT NULL,
+  units       int NOT NULL CHECK (units >= 0),
+  PRIMARY KEY (location_id, week_start)
+);
+
+-- Lapis 3: eksperimen geografis. Pasangannya ditetapkan SEBELUM iklan tayang; memilih
+-- pembanding setelah melihat hasil berarti memilih kesimpulannya.
+CREATE TABLE ad_experiment_pairs (
+  campaign         text NOT NULL,
+  treatment_region text NOT NULL REFERENCES regions (code),
+  control_region   text NOT NULL REFERENCES regions (code),
+  PRIMARY KEY (campaign, treatment_region),
+  UNIQUE (campaign, control_region),
+  CHECK (treatment_region <> control_region)
+);
+
+CREATE TABLE ad_spend_daily (
+  campaign    text NOT NULL,
+  region_code text NOT NULL REFERENCES regions (code),
+  day         date NOT NULL,
+  spend_idr   bigint NOT NULL CHECK (spend_idr >= 0),
+  PRIMARY KEY (campaign, region_code, day)
+);
 
 -- ------------------------------------------------------------------- Lintas alur --
 

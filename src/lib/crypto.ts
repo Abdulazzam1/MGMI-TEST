@@ -7,10 +7,13 @@ const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const hmac = (purpose: string, code: string) =>
   createHmac('sha256', config.hologramSecret).update(`${purpose}:${code}`).digest();
 
+const randomCode = (length: number) => Array.from({ length }, () => ALPHABET[randomInt(ALPHABET.length)]).join('');
+
 /** Acak, bukan berurutan: melihat satu kode tidak memberi petunjuk kode lain. */
-export function newSerialCode(): string {
-  return `MGN-${Array.from({ length: 12 }, () => ALPHABET[randomInt(ALPHABET.length)]).join('')}`;
-}
+export const newSerialCode = () => `MGN-${randomCode(12)}`;
+
+/** Kode voucher iklan, dibuat baru untuk tiap orang. */
+export const newVoucherCode = () => `VC-${randomCode(10)}`;
 
 /** Isi QR pada hologram (sisi luar, bisa dilihat siapa saja). */
 export const qrPayload = (code: string) => `${code}.${hmac('qr', code).toString('hex').slice(0, 16)}`;
